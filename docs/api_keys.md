@@ -1,6 +1,8 @@
 # API Keys
 
-Tenant-scoped API keys for external application integration with GOMSGGW.
+Tenant-scoped API keys for external application integration with GOMSGGW. For portal issuance and rotation, see [Admin Onboarding](admin_onboarding.md#8-issue-and-rotate-tenant-api-keys); for request authentication, see [Direct Integration](direct_integration.md#tenant-api-key-authentication).
+
+Only `web` clients can use the REST messaging APIs; creating a key for a legacy client does not enable REST access.
 
 ---
 
@@ -12,7 +14,7 @@ gateway without using client credentials directly. Keys are:
 - **Hashed at rest** (SHA-256) — the raw key is only returned once on creation
 - **Scoped to specific numbers** (optional) — restrict which numbers an app can send from
 - **Scoped by permission** — `send`, `batch`, `usage`
-- **Rate-limited independently** — or inherit client limits
+- **Optional independent HTTP rate limit** — a positive value limits requests per minute; zero disables the per-key HTTP limiter, while client message quotas still apply
 
 **Format**: `gw_live_<64 hex chars>` (total ~72 characters)
 
@@ -73,11 +75,11 @@ curl -X POST http://gateway:3000/messages/send \
   }'
 ```
 
-API keys work with all client-authenticated endpoints:
-- `POST /messages/send` — requires `send` scope
-- `POST /messages/batch` — requires `batch` scope
-- `GET /messages/usage` — requires `usage` scope
-- `GET /messages/batch/{id}` — requires `batch` scope
+API keys work with all client-authenticated endpoints according to their scopes:
+- `POST /messages/send` and `POST /messages` — require `send` scope
+- `GET /messages/usage` and `GET /messages/history` — require `usage` scope
+- `POST /messages/batch` and `POST /messages/batch/check` — require `batch` scope
+- Batch list/detail/item reads and batch/item cancellation — require `batch` scope
 
 ---
 
@@ -91,6 +93,8 @@ API keys can optionally be restricted to specific phone numbers:
 | `[1, 3]` | Key can **only** send from number IDs 1 and 3 |
 
 If an API key tries to send from an unauthorized number, the gateway returns `403 Forbidden`.
+
+Number restrictions apply to single-send and batch `from` values. They do not partition usage/history by key or number, and batch list/detail/cancel operations are scoped to the parent client rather than the key that created each job. Use separate clients when those boundaries are required.
 
 ---
 
@@ -118,9 +122,9 @@ curl -X DELETE http://gateway:3000/clients/1/api-keys/5 \
 
 | Scope | Permissions |
 |-------|-------------|
-| `send` | Send individual messages via `POST /messages/send` |
-| `batch` | Submit and track batch jobs via `POST /messages/batch` |
-| `usage` | Read usage statistics via `GET /messages/usage` |
+| `send` | Send individual messages via `POST /messages/send` and `POST /messages` |
+| `batch` | Submit/check batches and list, inspect, or cancel batch jobs/items through `/messages/batch*` |
+| `usage` | Read usage via `GET /messages/usage` and history via `GET /messages/history` |
 
 Scopes are comma-separated in the `scopes` field: `"send,batch,usage"`.
 

@@ -35,20 +35,20 @@ docker-compose up -d
 | Feature | Legacy | Web |
 |---------|--------|-----|
 | Protocol | SMPP/MM4 | REST/Webhook |
-| Auth | SMPP Bind | HTTP Basic/Bearer |
-| Message Splitting | Always | Configurable |
+| Auth | SMPP Bind | HTTP Basic/Bearer or tenant API key |
+| Message Splitting | Protocol-based | Webhook splitting setting is stored but not currently enforced |
 | API Format | N/A | generic, bicom, telnyx |
 | Use Case | Zultys MX | Bicom PBXware, Web Apps |
 
 ### Additional Features
 
 - **Usage Limits** - Burst/daily/monthly quotas (SMS & MMS) with timezone support
-- **Number Organization** - Tags and groups for multi-tenant deployments
+- **Number Organization** - Tags and groups for metadata, reporting, usage responses, and generic-format webhook payloads
 - **Per-Number Auto-Reply** - Configurable auto-response on inbound (SMS + MMS) with STOP respect and per-texter cooldown
 - **Per-Number Email Delivery** - Deliver inbound SMS/MMS to email recipients asynchronously, alongside or instead of the normal endpoint
 - **MMS Transcoding** - Automatic media optimization for carrier limits
 - **Enhanced Logging** - Client types, delivery methods, segment tracking
-- **Global Retry Config** - Configurable retries for webhooks, SMPP, MM4
+- **Webhook Timeout** - Per-client timeout override; the current generic retry path is fixed at three retries with a ten-second delay
 
 ---
 
@@ -57,7 +57,8 @@ docker-compose up -d
 ### Zultys MX (SMPP/Legacy)
 
 ```bash
-# Create legacy client (address required for IP ACL)
+# Create legacy client (address required for MM4 identification/delivery;
+# use external firewall rules to restrict SMPP source IPs)
 curl -X POST http://gateway:3000/clients \
   -H "Authorization: Basic $(echo -n 'admin:API_KEY' | base64)" \
   -H "Content-Type: application/json" \
@@ -70,7 +71,7 @@ curl -X POST http://gateway:3000/clients/1/numbers \
   -d '{"number":"+12505551234","carrier":"telnyx"}'
 ```
 
-**Zultys SMPP Settings**: Host: `gateway-ip`, Port: `9550`, System ID: `zultys`, Bind: Transceiver
+**Zultys SMPP Settings**: Host: `gateway-ip`, Port: `2775`, System ID: `zultys`, Bind: Transceiver
 
 ### Bicom PBXware (REST API)
 
@@ -81,17 +82,23 @@ curl -X POST http://gateway:3000/clients \
   -H "Content-Type: application/json" \
   -d '{"username":"bicom","password":"api_key","type":"web","name":"Bicom PBXware","timezone":"America/Vancouver"}'
 
-# Configure Bicom format and webhook
+# Configure Bicom format, Bearer client auth, and webhook
 curl -X PUT http://gateway:3000/clients/2/settings \
   -H "Authorization: Basic $(echo -n 'admin:API_KEY' | base64)" \
   -H "Content-Type: application/json" \
-  -d '{"api_format":"bicom","default_webhook":"https://bicom.local/smsservice/connector"}'
+  -d '{"api_format":"bicom","auth_method":"bearer","default_webhook":"https://bicom.local/smsservice/connector"}'
 
-# Send SMS
+# Assign a different number to this client (numbers are globally unique)
+curl -X POST http://gateway:3000/clients/2/numbers \
+  -H "Authorization: Basic $(echo -n 'admin:API_KEY' | base64)" \
+  -H "Content-Type: application/json" \
+  -d '{"number":"+12025550101","carrier":"telnyx"}'
+
+# Send SMS with Bearer Base64 client credentials
 curl -X POST http://gateway:3000/messages/send \
   -H "Authorization: Bearer $(echo -n 'bicom:api_key' | base64)" \
   -H "Content-Type: application/json" \
-  -d '{"from":"+12505551234","to":"+14155559876","text":"Hello!"}'
+  -d '{"from":"+12025550101","to":"+12025550199","text":"Hello!"}'
 ```
 
 ### Per-Number Auto-Reply (Bounce)
@@ -105,8 +112,8 @@ accept text messages, please call us instead."
 AUTO_REPLY_ENABLED=true
 AUTO_REPLY_DEFAULT_MESSAGE="This number does not accept text messages. Please call us instead."
 
-# 2. Find the number's DB id (note "id" in each entry's "numbers")
-curl -u admin:$API_KEY http://gateway:3000/clients/7 | jq '.numbers[] | {id, number, settings}'
+# 2. Find the number's DB id (note the "id" field in each array entry)
+curl -u admin:$API_KEY http://gateway:3000/clients/7/numbers | jq '.[] | {id, number, settings}'
 
 # 3. Enable + customize on the specific number
 curl -X PUT http://gateway:3000/numbers/42/auto-reply \
@@ -168,6 +175,7 @@ per row.
 | GET | `/stats` | Connection stats |
 | GET | `/clients` | List all clients |
 | POST | `/clients` | Create client |
+| PATCH | `/clients/{id}` | Update client name, type, or address |
 | DELETE | `/clients/{id}` | Delete a client |
 | PATCH | `/clients/{id}/password` | Update client password |
 | GET | `/clients/{id}/numbers` | List client numbers |
@@ -194,7 +202,12 @@ per row.
 | POST | `/carriers` | Add carrier |
 | POST | `/clients/reload` | Reload clients from DB |
 | POST | `/carriers/reload` | Reload carriers |
-| POST | `/inbound/{carrier}` | Carrier inbound webhook (Telnyx/Twilio/OVP) |
+
+### Public Carrier Callbacks (no admin auth)
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| POST | `/inbound/{carrier}` | Carrier inbound webhook using the generated carrier UUID (Telnyx/Twilio/OVP); no signature verification is currently implemented |
 
 ### Web Client Endpoints (client auth or API key)
 
@@ -231,7 +244,7 @@ API_KEY=your-admin-api-key
 
 # Server Ports
 WEB_LISTEN=0.0.0.0:3000
-SMPP_LISTEN=0.0.0.0:9550
+SMPP_LISTEN=0.0.0.0:2775
 MM4_LISTEN=0.0.0.0:2566
 
 # PostgreSQL
@@ -242,17 +255,14 @@ POSTGRES_PASSWORD=your-secure-password
 POSTGRES_DB=smsgw
 ```
 
-### Global Retry Configuration
+### Timeout and Retry Behavior
 
 ```bash
-WEBHOOK_RETRIES=3
 WEBHOOK_TIMEOUT_SECS=10
-SMPP_RETRIES=3
 SMPP_TIMEOUT_SECS=30
-MM4_RETRIES=3
-MM4_TIMEOUT_SECS=60
-NOTIFY_SENDER_ON_FAILURE=true
 ```
+
+The current runtime honors webhook timeout and SMPP keepalive timeout settings. `WEBHOOK_RETRIES`, `WEBHOOK_RETRY_DELAY_SECS`, `SMPP_RETRIES`, `MM4_RETRIES`, `MM4_TIMEOUT_SECS`, and `NOTIFY_SENDER_ON_FAILURE` are loaded but do not control the generic router retry path. That path currently performs up to three retries with a ten-second sleep.
 
 See [sample.env](sample.env) for all available options.
 
@@ -263,6 +273,8 @@ See [sample.env](sample.env) for all available options.
 ```bash
 cd scripts
 pip install requests
+# Root Compose from the host: export MSGGW_BASE_URL=http://localhost
+# Direct binary/default listener:
 export MSGGW_BASE_URL=http://localhost:3000
 export MSGGW_API_KEY=your-api-key
 python main.py
@@ -274,7 +286,7 @@ Interactive menu for managing carriers, clients, and numbers. See [scripts/READM
 
 ## Admin Control Panel (Web UI)
 
-A Vue 3 + Vite admin portal lives in [admin-ui/](admin-ui/) and covers the same operations as the Python CLI — carriers, clients, numbers (bulk add, auto-reply), API keys, failovers, and SMPP session status. You only need the gateway URL and the `API_KEY` master key.
+A Vue 3 + Vite admin portal lives in [admin-ui/](admin-ui/) and covers core carrier, client, number, API-key, failover, and session administration. The CLI and portal have some feature differences: the CLI includes batch-job inspection, while the portal includes email-delivery configuration. You only need the gateway URL and the `API_KEY` master key for the portal.
 
 **Alongside the gateway (same compose stack):** the root `docker-compose.yml` includes the `admin-ui` service — `docker compose up -d --build` brings it up at `http://<host>:8080/ui/` with the API proxied in-stack.
 
@@ -304,6 +316,8 @@ The `Makefile` runs the root package only; `migration/` has a pre-existing dupli
 | Document | Description |
 |----------|-------------|
 | [Architecture](docs/architecture.md) | System design and message flow |
+| [Admin Onboarding](docs/admin_onboarding.md) | Portal-first tenant/client and number provisioning |
+| [Direct Integration](docs/direct_integration.md) | Web-client REST/webhook setup and verification |
 | [API Reference](docs/api_reference.md) | Complete endpoint documentation |
 | [Deployment](docs/deployment.md) | Docker setup & production config |
 | [Configuration](docs/configuration.md) | All environment variables |
@@ -322,7 +336,9 @@ The `Makefile` runs the root package only; `migration/` has a pre-existing dupli
 - **Passwords encrypted** at rest using AES-256
 - **Admin endpoints** protected by `API_KEY`
 - **Client endpoints** use Basic/Bearer auth
-- **SMPP ACL** validates source IP for legacy clients
+- **SMPP network restrictions** must be enforced externally; the current bind handler does not validate source IP against the client address
+- **MM4 client identification** uses the legacy client address for source-IP matching
+- **Carrier inbound callbacks** are public and currently do not verify carrier signatures
 - **CORS** for browser callers defaults to any origin (`CORS_ALLOWED_ORIGINS=*`) — the `API_KEY` still gates access; restrict it when exposing the admin API to the internet
 - Usernames stored in plaintext (used as lookup key)
 

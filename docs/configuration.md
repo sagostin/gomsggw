@@ -52,12 +52,13 @@ POSTGRES_PORT=5432
 
 ### POSTGRES_USER
 
-**Default**: `gomsggw`
+**Required**: Yes; no code default
+**`sample.env` value**: `smsgw`
 
 Database username.
 
 ```bash
-POSTGRES_USER=gomsggw
+POSTGRES_USER=smsgw
 ```
 
 ### POSTGRES_PASSWORD
@@ -72,12 +73,13 @@ POSTGRES_PASSWORD=secure_database_password
 
 ### POSTGRES_DB
 
-**Default**: `gomsggw`
+**Required**: Yes; no code default
+**`sample.env` value**: `smsgw`
 
 Database name.
 
 ```bash
-POSTGRES_DB=gomsggw
+POSTGRES_DB=smsgw
 ```
 
 ### POSTGRES_SSLMODE
@@ -116,9 +118,9 @@ WEB_LISTEN=0.0.0.0:3000
 
 ### API_KEY
 
-**Required**: Yes
+**Required for administration**: Yes
 
-API key for admin endpoint authentication.
+API key for admin endpoint authentication. The gateway can start without it, but authenticated management requests then return `500 Internal Server Error`.
 
 ```bash
 API_KEY=your-admin-api-key
@@ -174,12 +176,12 @@ SERVER_ADDRESS=https://sms.example.com
 
 ### SMPP_LISTEN
 
-**Default**: `0.0.0.0:9550`
+**Default**: `0.0.0.0:2775`
 
 Address and port for the SMPP server.
 
 ```bash
-SMPP_LISTEN=0.0.0.0:9550
+SMPP_LISTEN=0.0.0.0:2775
 ```
 
 ### SMPP_TLS_ENABLED
@@ -221,7 +223,8 @@ SMPP_TLS_KEY=/etc/ssl/private/smpp.key
 
 ### MM4_LISTEN
 
-**Default**: `0.0.0.0:2566`
+**Supplied `sample.env`/Compose value**: `0.0.0.0:2566`
+**Required in practice**: set explicitly; the MM4 server has no 2566 fallback in code
 
 Address and port for the MM4 (SMTP) server.
 
@@ -291,9 +294,10 @@ LOG_FORMAT=json
 
 ### LOKI_ENABLED
 
-**Default**: `false`
+**Default in `sample.env`**: `true`
+**Runtime behavior**: disabled unless explicitly enabled
 
-Enable Loki log shipping.
+Enable Loki log shipping. The sample file enables it, so set it to `false` when no Loki service is configured.
 
 ```bash
 LOKI_ENABLED=true
@@ -338,7 +342,7 @@ LOKI_PASSWORD=
 
 **Default**: `false`
 
-When `true`, the SMPP and MM4 servers honour the HAProxy PROXY protocol on their listening sockets. Enable this if you front the gateway with HAProxy and want the real client IP in ACL checks (SMPP bind) and MM4 session tracking.
+When `true`, the SMPP and MM4 servers honour the HAProxy PROXY protocol on their listening sockets. Enable this if you front the gateway with HAProxy and want the real client IP in logs and MM4 session tracking. The current SMPP bind handler does not enforce `Client.Address` as a source-IP ACL.
 
 ```bash
 HAPROXY_PROXY_PROTOCOL=true
@@ -461,13 +465,12 @@ DEFAULT_SMS_PERIOD=daily
 
 ## Global Retry Configuration
 
-These settings control retry behavior for all message delivery attempts.
+The generic router currently retries a failed delivery up to three times with a ten-second sleep. Only the timeout settings below affect their documented runtime paths. The retry-count, retry-delay, MM4-timeout, and sender-notification variables are loaded into configuration but are not consumed by the generic router retry logic.
 
 ### WEBHOOK_RETRIES
 
 **Default**: `3`
-
-Number of webhook delivery retry attempts for web clients.
+**Status**: ⚠️ Loaded but not used to configure generic webhook retries.
 
 ```bash
 WEBHOOK_RETRIES=3
@@ -477,7 +480,7 @@ WEBHOOK_RETRIES=3
 
 **Default**: `10`
 
-Webhook request timeout in seconds.
+Webhook request timeout in seconds. A positive per-client `webhook_timeout_secs` overrides this value.
 
 ```bash
 WEBHOOK_TIMEOUT_SECS=10
@@ -486,8 +489,7 @@ WEBHOOK_TIMEOUT_SECS=10
 ### WEBHOOK_RETRY_DELAY_SECS
 
 **Default**: `5`
-
-Delay between webhook retry attempts in seconds.
+**Status**: ⚠️ Loaded but not used; generic retry sleep is currently ten seconds.
 
 ```bash
 WEBHOOK_RETRY_DELAY_SECS=5
@@ -496,8 +498,7 @@ WEBHOOK_RETRY_DELAY_SECS=5
 ### SMPP_RETRIES
 
 **Default**: `3`
-
-Number of SMPP delivery retry attempts for legacy clients.
+**Status**: ⚠️ Loaded but not used to configure generic router retries.
 
 ```bash
 SMPP_RETRIES=3
@@ -507,7 +508,7 @@ SMPP_RETRIES=3
 
 **Default**: `30`
 
-SMPP operation timeout in seconds.
+SMPP keepalive timeout in seconds.
 
 ```bash
 SMPP_TIMEOUT_SECS=30
@@ -516,8 +517,7 @@ SMPP_TIMEOUT_SECS=30
 ### MM4_RETRIES
 
 **Default**: `3`
-
-Number of MM4 (MMS) delivery retry attempts.
+**Status**: ⚠️ Loaded but not used to configure generic router retries.
 
 ```bash
 MM4_RETRIES=3
@@ -526,8 +526,7 @@ MM4_RETRIES=3
 ### MM4_TIMEOUT_SECS
 
 **Default**: `60`
-
-MM4 operation timeout in seconds (longer default due to MMS size).
+**Status**: ⚠️ Loaded but not consumed by the current runtime.
 
 ```bash
 MM4_TIMEOUT_SECS=60
@@ -536,8 +535,7 @@ MM4_TIMEOUT_SECS=60
 ### NOTIFY_SENDER_ON_FAILURE
 
 **Default**: `true`
-
-Send error notification back to sender when message delivery fails.
+**Status**: ⚠️ Loaded but not consumed by the current generic failure-notification path.
 
 ```bash
 NOTIFY_SENDER_ON_FAILURE=true
@@ -630,7 +628,7 @@ CORS_ALLOWED_ORIGINS=*
 
 # Services
 WEB_LISTEN=0.0.0.0:3000
-SMPP_LISTEN=0.0.0.0:9550
+SMPP_LISTEN=0.0.0.0:2775
 MM4_LISTEN=0.0.0.0:2566
 SERVER_ID=gateway1
 SERVER_ADDRESS=http://your-gateway.example.com:3000
@@ -663,6 +661,8 @@ TRANSCODE_TEMP_PATH=/tmp/gomsggw/transcode
 
 ---
 
+For operator use of these reload operations and carrier restart requirements, see [Admin Onboarding](admin_onboarding.md#reload-versus-restart).
+
 ## Runtime Reload
 
 Some configurations can be reloaded at runtime via the API:
@@ -681,7 +681,7 @@ Reloads all clients and numbers from the database.
 POST /carriers/reload
 ```
 
-Reloads carrier configurations.
+Reloads carrier lookup maps from the database. It does not rebuild the outbound router's carrier route list. Restart the gateway after adding a carrier or replacing its outbound handler/credentials.
 
 > [!NOTE]
-> Core server settings (ports, database connection, encryption key) require a full restart to take effect.
+> Core server settings (ports, database connection, encryption key) require a full restart to take effect. New outbound carrier routes also require a restart. See [Admin Onboarding](admin_onboarding.md#reload-versus-restart).

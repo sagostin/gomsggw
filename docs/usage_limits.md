@@ -1,15 +1,15 @@
 # Usage Limits
 
-This document covers SMS/MMS quota management and rate limiting in GOMSGGW.
+This document covers SMS/MMS quota management and rate limiting in GOMSGGW. For portal configuration, see [Admin Onboarding](admin_onboarding.md#usage-limits); for API verification, see [Direct Integration](direct_integration.md#7-verify-usage-and-history).
 
 ## Overview
 
-GOMSGGW implements a comprehensive limit system with:
+GOMSGGW implements a limit system with:
 - **Separate SMS and MMS limits**
-- **Three time periods**: Burst (per-minute), Daily, Monthly
-- **Two-level hierarchy**: Client → Number
-- **Direction control**: Outbound only (default) or both directions
-- **Timezone-aware**: Periods reset at client's local midnight
+- **Three time periods**: Burst (rolling one-minute window), Daily, Monthly
+- **Number-level overrides**: a positive number limit replaces the client limit for the same type and period
+- **Outbound checks with direction-unfiltered client accounting**: checks run for outbound traffic, while client-level usage/enforcement queries count both inbound and outbound records; `limit_both` does not add inbound enforcement calls
+- **Timezone-aware**: daily and monthly periods use the client's local timezone
 
 ---
 
@@ -18,29 +18,25 @@ GOMSGGW implements a comprehensive limit system with:
 ```mermaid
 flowchart TD
     MSG[Outbound Message]
-    NS{Number Settings?}
-    NL{Under Number Limit?}
-    CS{Client Settings?}
-    CL{Under Client Limit?}
+    NS{Positive number limit?}
+    NL{Under selected number limit?}
+    CS{Positive client limit?}
+    CL{Under selected client limit?}
     SEND[Send to Carrier]
     BLOCK[Block Message]
-    
+
     MSG --> NS
-    NS -->|Has Limit| NL
-    NS -->|No Limit| CS
-    NL -->|Yes| CS
+    NS -->|Yes| NL
+    NS -->|No| CS
+    NL -->|Yes| SEND
     NL -->|No| BLOCK
-    CS -->|Has Limit| CL
-    CS -->|No Limit| SEND
+    CS -->|Yes| CL
+    CS -->|No| SEND
     CL -->|Yes| SEND
     CL -->|No| BLOCK
 ```
 
-### Resolution Priority
-
-1. **NumberSettings** (if > 0) - Per-number override
-2. **ClientSettings** - Client-level default
-3. **Unlimited** (0 = no limit)
+For each message type and period, the gateway selects one effective limit: a positive number limit replaces the client limit. It does not then check the client limit as an additional cap. Current enforcement calls are outbound-only, and limit checks return early when the client has no settings row, so create client settings before relying on number-only limits.
 
 ---
 
@@ -50,7 +46,7 @@ flowchart TD
 
 | Period | Field Suffix | Description |
 |--------|--------------|-------------|
-| **Burst** | `_burst_limit` | Max messages per **minute** |
+| **Burst** | `_burst_limit` | Max messages in a rolling one-minute window |
 | **Daily** | `_daily_limit` | Max messages per **day** (resets at midnight) |
 | **Monthly** | `_monthly_limit` | Max messages per **month** (resets 1st) |
 
@@ -63,10 +59,10 @@ flowchart TD
 
 ### Direction
 
-| Setting | Behavior |
-|---------|----------|
-| `limit_both: false` | Only outbound messages count (default) |
-| `limit_both: true` | Both inbound and outbound count |
+| Setting | Stored value | Current runtime behavior |
+|---------|--------------|--------------------------|
+| `limit_both: false` | Outbound-only preference (default) | Checks are invoked for outbound messages, but client-level accounting has no direction filter; recorded inbound traffic can consume a later outbound client quota |
+| `limit_both: true` | Requests inbound+outbound behavior | Persisted and returned by APIs, but current enforcement call sites still check outbound only |
 
 ---
 
@@ -75,11 +71,13 @@ flowchart TD
 ### Client-Level Settings
 
 ```bash
-# Create client with settings
+# Create client (password required; settings/limits are configured separately)
 curl -X POST http://gateway:3000/clients \
   -H "Authorization: Basic $(echo -n 'admin:API_KEY' | base64)" \
+  -H "Content-Type: application/json" \
   -d '{
     "username": "acme_corp",
+    "password": "replace-with-a-strong-client-password",
     "name": "ACME Corporation",
     "type": "web",
     "timezone": "America/Vancouver"
@@ -90,6 +88,7 @@ curl -X POST http://gateway:3000/clients \
 # Configure limits
 curl -X PUT http://gateway:3000/clients/1/settings \
   -H "Authorization: Basic $(echo -n 'admin:API_KEY' | base64)" \
+  -H "Content-Type: application/json" \
   -d '{
     "sms_daily_limit": 10000,
     "mms_daily_limit": 1000,
@@ -104,6 +103,7 @@ curl -X PUT http://gateway:3000/clients/1/settings \
 # Add number with settings override
 curl -X POST http://gateway:3000/clients/1/numbers \
   -H "Authorization: Basic $(echo -n 'admin:API_KEY' | base64)" \
+  -H "Content-Type: application/json" \
   -d '{
     "number": "+15551234567",
     "carrier": "telnyx"
@@ -114,9 +114,10 @@ curl -X POST http://gateway:3000/clients/1/numbers \
 # Configure number-specific limits
 curl -X PUT http://gateway:3000/numbers/5/settings \
   -H "Authorization: Basic $(echo -n 'admin:API_KEY' | base64)" \
+  -H "Content-Type: application/json" \
   -d '{
     "sms_daily_limit": 500,
-    "limit_both": true
+    "limit_both": false
   }'
 ```
 
@@ -176,9 +177,9 @@ Client: HighVolume
 └── Number: 15551111111 (no override)
 ```
 
-**Behavior**: Max 50 SMS per minute to prevent carrier throttling, up to 100k per day.
+**Behavior**: Max 50 SMS in the rolling one-minute window, up to 100k per day.
 
-### Scenario 4: Bidirectional Limits
+### Scenario 4: Persisted Bidirectional Flag
 
 ```
 Client: SupportLine
@@ -187,7 +188,7 @@ Client: SupportLine
 └── Number: 15551111111
 ```
 
-**Behavior**: 2000 messages total per day, counting **both** inbound and outbound.
+**Current behavior**: the flag is stored and returned by APIs, but enforcement calls remain outbound-only. Client-level accounting nevertheless has no direction filter, so inbound records can consume a later outbound client quota even with `limit_both=false`. Do not rely on a consistently isolated direction-specific cap.
 
 ---
 
@@ -197,11 +198,11 @@ Client: SupportLine
 
 | Entry Point | Limit Check Type |
 |-------------|------------------|
-| REST API `/messages/send` | Comprehensive (burst/daily/monthly, SMS/MMS, timezone-aware) |
-| SMPP `submit_sm` | Comprehensive via Router |
-| Internal routing | Comprehensive via Router |
+| REST API `/messages/send` | Synchronous check before queueing |
+| SMPP `submit_sm` | Asynchronous check via Router after the normal SMPP response |
+| Internal routing | Asynchronous check via Router |
 
-> All entry points now use the same `CheckMessageLimits()` function for consistent enforcement.
+> Entry points use `CheckMessageLimits()`, but client-level accounting has no direction filter. Number-only limits also require a client settings row.
 
 ### Response on Limit Exceeded
 
@@ -218,7 +219,7 @@ Client: SupportLine
 }
 ```
 
-**SMPP**: Error code `0x00000058` (Denied by policy)
+**SMPP**: submission returns the normal SMPP response after queueing. Limit rejection occurs asynchronously in the router; a synchronous `0x00000058` policy response is not implemented by the current submission path.
 
 ---
 
@@ -226,7 +227,7 @@ Client: SupportLine
 
 Check current usage against limits:
 
-```bash
+```http
 GET /messages/usage
 Authorization: Basic <client_credentials>
 ```
@@ -268,7 +269,7 @@ Authorization: Basic <client_credentials>
 }
 ```
 
-> The `direction` field indicates that per-number usage counts outbound messages only. Set `limit_both: true` on number settings to count both directions.
+> The `direction` field indicates that per-number usage display counts outbound messages only. Client-level usage and enforcement accounting have no direction filter, so inbound records can consume a later outbound client quota. The persisted `limit_both` flag does not add inbound enforcement calls.
 
 ---
 
@@ -283,9 +284,9 @@ Authorization: Basic <client_credentials>
 
 ### Multi-Tenant Limits
 
-1. Use **NumberSettings** for tenant-specific quotas
-2. Use **ClientSettings** as a global safety cap
-3. Use `limit_both: true` for support lines where inbound/outbound should be balanced
+1. Use **NumberSettings** for number-specific overrides, remembering that they replace rather than stack with client limits
+2. Use separate clients for independent credential/routing boundaries
+3. Do not rely on `limit_both: true` for inbound enforcement in the current implementation, and remember that client-level accounting still has no direction filter
 
 ### Monitoring
 

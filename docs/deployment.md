@@ -55,7 +55,7 @@ POSTGRES_DB=smsgw
 WEB_LISTEN=0.0.0.0:3000
 
 # SMPP (for Zultys, legacy clients)
-SMPP_LISTEN=0.0.0.0:9550
+SMPP_LISTEN=0.0.0.0:2775
 
 # MM4 (for MMS)
 MM4_LISTEN=0.0.0.0:2566
@@ -70,33 +70,23 @@ PROMETHEUS_PATH=/metrics
 > [!NOTE]
 > Carriers are managed via the REST API, not environment variables. Use the CLI tool or `POST /carriers` to add carriers (twilio, telnyx, onevoiceplus) after initial startup. See [API Reference](api_reference.md) for the request shape.
 
-### Global Retry Settings
+### Timeout and Retry Behavior
 
 ```bash
-# Webhook (web clients)
-WEBHOOK_RETRIES=3
 WEBHOOK_TIMEOUT_SECS=10
-WEBHOOK_RETRY_DELAY_SECS=5
-
-# SMPP (SMS)
-SMPP_RETRIES=3
 SMPP_TIMEOUT_SECS=30
-
-# MM4 (MMS)
-MM4_RETRIES=3
-MM4_TIMEOUT_SECS=60
-
-# Send error messages back to sender on failure
-NOTIFY_SENDER_ON_FAILURE=true
 ```
+
+Webhook timeout and SMPP keepalive timeout are honored. Retry-count, retry-delay, MM4-timeout, and sender-notification variables are loaded but do not tune the current generic router, which retries up to three times with a ten-second sleep.
 
 ### MMS Configuration
 
 ```bash
 # Public base URL — REQUIRED for outbound MMS. The gateway embeds this
 # in absolute media URLs (e.g. https://sms.example.com/media/<token>) that
-# carriers fetch. Without it, outbound MMS delivery will fail.
-SERVER_ADDRESS=http://your-public-host:3000
+# carriers fetch. Use the public host-mapped URL, not an unpublished container port.
+# Switch to https://your-public-host after configuring the TLS reverse proxy.
+SERVER_ADDRESS=http://your-public-host
 
 # Media transcoding temp directory
 TRANSCODE_TEMP_PATH=./transcode
@@ -110,7 +100,8 @@ MM4_DEBUG=false
 ### Logging
 
 ```bash
-# Loki (optional)
+# Loki (optional; sample.env enables it, so disable unless configured)
+LOKI_ENABLED=false
 LOKI_URL=http://loki:3100/loki/api/v1/push
 LOKI_USERNAME=
 LOKI_PASSWORD=
@@ -165,8 +156,8 @@ services:
     networks:
       - gomsggw-network
     ports:
-      - "3000:3000" # Web API
-      - "9550:9550" # SMPP
+      - "80:3000" # Web API
+      - "2775:2775" # SMPP
       - "2566:2566" # MM4
     environment:
       - SERVER_ID=gomsggw1
@@ -198,10 +189,10 @@ volumes:
   postgres_data:
 ```
 
-The `admin-ui` service builds the Vue 3 admin control panel from `admin-ui/` and serves it on port 8080 (path `/ui/`), with the admin API proxied in-stack to the gateway — no CORS configuration required. See [admin-ui/README.md](../admin-ui/README.md) and [Caddyfile.example](../Caddyfile.example) for TLS fronting options.
+The `admin-ui` service builds the Vue 3 admin control panel from `admin-ui/` and serves it on port 8080 (path `/ui/`), with the admin API proxied in-stack to the gateway — no CORS configuration required. From the host, the gateway API is `http://localhost` because host port `80` maps to container port `3000`; direct-binary/default access uses `http://localhost:3000`. See [admin-ui/README.md](../admin-ui/README.md) and [Caddyfile.example](../Caddyfile.example) for TLS fronting options.
 
 > [!NOTE]
-> **Prometheus port (2550) is intentionally not exposed** in the default compose file — the gateway scrapes metrics on a private network. To scrape from your host or a Prometheus container on another network, add `- "2550:2550"` to the `gomsggw` service `ports:` list, or run Prometheus on the same `gomsggw-network` bridge.
+> **Prometheus port (2550) is intentionally not exposed** in the default compose file. Prometheus scrapes the gateway's metrics endpoint over `gomsggw-network`. To scrape from your host, add `- "2550:2550"` to the `gomsggw` service `ports:` list and then use `http://localhost:2550/metrics`; do not use that host URL with the unmodified Compose file.
 
 > [!WARNING]
 > The default compose file publishes the PostgreSQL port (`5432:5432`) on the host. For production, remove that line and let the gateway reach the database over the internal `gomsggw-network` only.
@@ -226,71 +217,15 @@ docker-compose down
 
 ## Initial Setup
 
-### 1. Start Services
+Follow [Admin Onboarding](admin_onboarding.md) for the complete portal/API workflow. The required order is:
 
-```bash
-docker-compose up -d
-```
+1. Start services and verify `/health`.
+2. Add a supported carrier with name equal to its backend type (`twilio`, `telnyx`, or `onevoiceplus`).
+3. Restart `gomsggw` so outbound carrier routes are registered.
+4. Create the client, configure settings separately, and add numbers.
+5. Configure the carrier callback with the generated carrier UUID and verify with controlled traffic.
 
-### 2. Add Carriers
-
-Using the CLI tool:
-
-```bash
-cd scripts
-pip install requests
-export MSGGW_BASE_URL=http://localhost:3000
-export MSGGW_API_KEY=your-admin-api-key
-python main.py
-# Choose: 2) Add carrier
-```
-
-Or via API:
-
-```bash
-curl -X POST http://localhost:3000/carriers \
-  -H "Authorization: Basic $(echo -n 'admin:API_KEY' | base64)" \
-  -d '{"name":"telnyx","type":"telnyx","username":"api_key","password":""}'
-```
-
-### 3. Create Clients
-
-**Zultys (Legacy/SMPP):**
-
-```bash
-# Using CLI tool
-python main.py
-# Choose: 5) Create client
-# Type: 1 (legacy)
-```
-
-**Bicom (Web/REST):**
-
-```bash
-# Using CLI tool
-python main.py
-# Choose: 5) Create client
-# Type: 2 (web)
-# Then: 6) Update client settings
-# Set API Format: 2 (bicom)
-```
-
-### 4. Add Phone Numbers
-
-```bash
-python main.py
-# Choose: 8) Add numbers to client
-# Enter client username
-# Enter carrier name
-# Enter numbers (comma-separated)
-```
-
-### 5. Reload Configuration
-
-```bash
-python main.py
-# Choose: 9) Reload all
-```
+Do not use the older CLI examples with a blank Telnyx password. Supply every field for a usable carrier and put the actual API key in Telnyx's `password`. The current handler writes a validation error for blank fields but does not stop processing, so an accidental submission can still create a row that requires controlled repair. Reload does not replace the carrier restart required for outbound routing.
 
 ---
 
@@ -301,7 +236,7 @@ On the Zultys MX system:
 | Setting | Value |
 |---------|-------|
 | SMPP Host | `gateway-ip` |
-| SMPP Port | `9550` |
+| SMPP Port | `2775` |
 | System ID | Client username from gateway |
 | Password | Client password from gateway |
 | Bind Type | Transceiver |
@@ -312,9 +247,9 @@ On the Zultys MX system:
 
 On Bicom PBXware:
 
-1. Create web client in gateway with `api_format: bicom`
+1. Create a web client in the gateway with `api_format: bicom` and `auth_method: bearer`.
 2. Configure PBXware SMS Connector:
-   - **Webhook URL**: `http://gateway:3000/messages/send`
+   - **Webhook URL**: the gateway's externally reachable `/messages/send` URL, using the public host-mapped origin (or `http://gomsggw:3000/messages/send` only from the Compose network)
    - **Auth Token**: `base64(username:password)`
    - **Inbound URL**: Your PBXware /smsservice/connector endpoint
 
@@ -323,13 +258,15 @@ On Bicom PBXware:
 ## Health Checks
 
 ```bash
-# API health
-curl http://localhost:3000/health
+# API health (root Compose maps host port 80 to gateway port 3000)
+curl http://localhost/health
 
 # Connection stats
-curl -u admin:API_KEY http://localhost:3000/stats
+curl -u admin:API_KEY http://localhost/stats
 
-# Prometheus metrics
+# Direct-binary/default API alternative: http://localhost:3000
+
+# Prometheus metrics, only after publishing 2550:2550 or from the private network
 curl http://localhost:2550/metrics
 ```
 
@@ -341,7 +278,7 @@ curl http://localhost:2550/metrics
 
 ```bash
 # Check SMPP is listening
-nc -zv gateway-ip 9550
+nc -zv gateway-ip 2775
 
 # Check logs for bind attempts
 docker-compose logs gomsggw | grep HandleBind
@@ -369,8 +306,10 @@ See [Backup & Restore Guide](backup.md) for full setup, automation, and restore 
 
 ## Production Considerations
 
+After deployment, continue with [Admin Onboarding](admin_onboarding.md) for carrier/client/number provisioning and [Direct Integration](direct_integration.md) for web-client verification.
+
 1. **Use HTTPS** - Put behind nginx/traefik with TLS
 2. **Firewall** - Restrict SMPP/MM4 to known IPs
 3. **Backups** - Enable scheduled backups with FTP offsite
 4. **Monitoring** - Export Prometheus metrics to Grafana
-5. **Log aggregation** - Enable Loki logging (`LOKI_ENABLED=true`)
+5. **Log aggregation** - Set `LOKI_ENABLED=true` only when a Loki service is configured; `sample.env` enables it by default

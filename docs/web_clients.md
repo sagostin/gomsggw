@@ -1,6 +1,6 @@
 # Web Client Integration
 
-Documentation for integrating modern web applications with GOMSGGW.
+Documentation for integrating modern web applications with GOMSGGW. For the source-verified task workflow, credential matrix, verification, and troubleshooting, start with [Direct Integration](direct_integration.md).
 
 ---
 
@@ -49,7 +49,6 @@ curl -X PUT http://gateway:3000/clients/1/settings \
     "default_webhook": "https://myapp.com/api/sms/inbound",
     "sms_daily_limit": 10000,
     "mms_daily_limit": 1000,
-    "webhook_retries": 3,
     "webhook_timeout_secs": 10
   }'
 ```
@@ -115,19 +114,21 @@ API keys support number-level scoping and permission scopes (`send`, `batch`, `u
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
 | `api_format` | string | generic | Webhook payload format: `generic`, `bicom`, `telnyx` |
-| `disable_message_splitting` | bool | false | Deliver long messages as single payload (web→web only) |
-| `webhook_retries` | int | 3 | Number of retry attempts for webhook delivery |
-| `webhook_timeout_secs` | int | 10 | Webhook request timeout in seconds |
-| `include_raw_segments` | bool | false | Include segment details in webhook payload |
+| `disable_message_splitting` | bool | false | Stored, but no current runtime consumer |
+| `webhook_retries` | int | 3 | Stored, but not consulted by current generic retry logic |
+| `webhook_timeout_secs` | int | 10 | Positive values override the global webhook timeout |
+| `include_raw_segments` | bool | false | Stored, but not included by current webhook construction |
 | `default_webhook` | string | - | Fallback webhook URL if number doesn't have one |
 
 ### API Format Options
 
-| Format | Auth Header | Payload Style | Use Case |
-|--------|-------------|---------------|----------|
+| Format | Webhook Auth Header | Payload Style | Use Case |
+|--------|---------------------|---------------|----------|
 | `generic` | Basic | `{id, from, to, text, media}` | General web apps |
-| `bicom` | Bearer | `{from, to, text, media_urls}` | Bicom PBXware |
+| `bicom` | Bearer Base64 | `{from, to, text, media_urls}` | Bicom PBXware |
 | `telnyx` | Basic | Nested `{data: {payload}}` | Telnyx-compatible |
+
+REST client authentication is selected independently with `auth_method`. For Bicom Bearer client authentication, set both `api_format=bicom` and `auth_method=bearer`. Tenant API keys bypass the client `auth_method` check.
 
 ### Update Settings
 
@@ -137,7 +138,7 @@ curl -X PUT http://gateway:3000/clients/{id}/settings \
   -H "Content-Type: application/json" \
   -d '{
     "api_format": "bicom",
-    "webhook_retries": 5,
+    "auth_method": "bearer",
     "webhook_timeout_secs": 15
   }'
 ```
@@ -148,7 +149,7 @@ curl -X PUT http://gateway:3000/clients/{id}/settings \
 
 ### Send SMS
 
-```bash
+```http
 POST /messages/send
 Authorization: Basic <credentials>
 Content-Type: application/json
@@ -162,7 +163,7 @@ Content-Type: application/json
 
 ### Send MMS
 
-```bash
+```http
 POST /messages/send
 Authorization: Basic <credentials>
 Content-Type: application/json
@@ -211,7 +212,7 @@ Inbound messages are delivered to your webhook as HTTP POST requests.
 
 ### Webhook Resolution
 
-The gateway looks for webhooks in this order:
+The gateway looks for webhooks in this order after optional email/auto-reply processing. Effective auto-reply can suppress normal delivery, and `email_delivery_mode=email_only` suppresses the normal endpoint:
 1. Number-specific `webhook` field
 2. Client `default_webhook` setting
 3. Error if neither configured
@@ -253,16 +254,23 @@ The gateway looks for webhooks in this order:
 
 ### Webhook Authentication
 
-The gateway sends your credentials in the Authorization header:
+The gateway sends your client username/password in the Authorization header. Generic and Telnyx-style formats use:
+
 ```
 Authorization: Basic <base64(username:password)>
 ```
 
-Verify this in your webhook handler for security.
+Bicom format instead uses:
+
+```
+Authorization: Bearer <base64(username:password)>
+```
+
+Verify the scheme and credentials for your configured API format. Tenant API keys are not used for outbound webhook authentication.
 
 ### Expected Response
 
-Return `2xx` for success. Any other status triggers retries.
+Return `2xx` for success. After Go's default redirect handling, a final response status of `300` or higher, or a request failure, enters the current generic retry path: up to three retries with a ten-second sleep. The `webhook_retries` setting does not tune that path.
 
 ---
 
@@ -272,7 +280,7 @@ Return `2xx` for success. Any other status triggers retries.
 
 ```bash
 curl http://gateway:3000/messages/usage \
-  -H "Authorization: Basic $(echo -n 'my_app:api_key' | base64)"
+  -H "Authorization: Basic $(echo -n 'my_app:secure_api_key_here' | base64)"
 ```
 
 **Response**:
@@ -312,12 +320,15 @@ curl http://gateway:3000/messages/usage \
 }
 ```
 
-### Limit Hierarchy
+### Limit Resolution
 
-1. **Number-level limit** (`NumberSettings`) — checked first, if configured
-2. **Client-level limit** (`ClientSettings`) — checked second, aggregates all numbers
-3. **Periods checked** — Burst (per-minute), Daily, Monthly
-4. **Direction** — Outbound by default; set `limit_both: true` to count both
+1. **Positive number-level limit** replaces the client limit for that message type and period
+2. **Zero number-level limit** inherits the corresponding client limit
+3. **Periods checked** — Burst (rolling minute), Daily, Monthly in the client timezone
+4. **Direction/accounting** — checks are invoked for outbound traffic, but client-level accounting has no direction filter; recorded inbound traffic can consume a later outbound client quota. Per-number usage display is separately outbound-only
+5. **Client settings required** — current limit checks return early when no client settings row exists, so create settings before relying on number-only limits
+
+Client totals and enforcement use direction-unfiltered accounting even though checks are invoked for outbound messages. Per-number usage display is separately outbound-only.
 
 See [Usage Limits](./usage_limits.md) for the full limit resolution flow, timezone handling, and per-period enforcement points.
 
@@ -393,6 +404,6 @@ See [Batch Sending](./batch_sending.md) for full details including CSV format, j
 3. **Monitor** usage with `/messages/usage`
 4. **Use API keys** for external applications instead of sharing client credentials
 5. **Use tags/groups** to organize numbers
-6. **Set per-number limits** for important numbers
-7. **Configure retries** appropriately for your use case
+6. **Set per-number limits** with the understanding that positive overrides replace client limits
+7. **Design for fixed generic retries** and idempotent webhook handling
 8. **Scope API keys** to specific numbers when possible

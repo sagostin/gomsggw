@@ -13,11 +13,12 @@ erDiagram
     Client ||--o{ TenantAPIKey : has
     Client ||--o{ BatchJob : submits
     ClientNumber ||--o| NumberSettings : has
-    ClientNumber }o--|| Carrier : uses
     TenantAPIKey ||--o{ APIKeyNumber : scopes
     APIKeyNumber }o--|| ClientNumber : references
     Client ||--o{ MsgRecordDBItem : generates
 ```
+
+`ClientNumber.carrier` stores a carrier name string, not a database foreign key. API-key number restrictions reference number IDs, while the global uniqueness of `ClientNumber.number` applies across clients.
 
 ---
 
@@ -34,16 +35,17 @@ Represents a messaging client (legacy or web).
 | `address` | string | Client address (IP or hostname) - required for legacy |
 | `type` | string | `"legacy"` or `"web"` |
 | `timezone` | string | IANA timezone for limit period calculation (default: UTC) |
-| `log_privacy` | bool | Redact message content in logs |
+| `log_privacy` | bool | Stored preference; current logging paths do not consistently enforce redaction |
 | `settings` | *ClientSettings | Client settings (limits, webhooks) |
 | `numbers` | []ClientNumber | Associated phone numbers |
 
 ### Address Field
 
 For legacy clients, the `address` field is used for:
-- **SMPP ACL**: Verify source IP on bind attempts
 - **MM4 Delivery**: Resolve hostname to IP for MMS delivery
 - **MM4 Inbound**: Verify source of incoming MMS messages
+
+The current SMPP bind handler does not use this field as a source-IP ACL. Restrict SMPP network access externally.
 
 Supports both IP addresses (`192.168.1.10`) and hostnames (`pbx.example.com`). Hostnames are resolved at runtime.
 
@@ -76,10 +78,10 @@ Settings applicable to all client types.
 | `auth_method` | string | basic | `basic` or `bearer` (how client authenticates) |
 | `api_format` | string | generic | `generic`, `bicom`, or `telnyx` (request/response structure) |
 | **Web-specific** ||||
-| `disable_message_splitting` | bool | false | Deliver long messages as single payload |
-| `webhook_retries` | int | 3 | Webhook retry attempts |
-| `webhook_timeout_secs` | int | 10 | Webhook request timeout |
-| `include_raw_segments` | bool | false | Include segment details in webhook |
+| `disable_message_splitting` | bool | false | Stored; no current runtime consumer |
+| `webhook_retries` | int | 3 | Stored; not consulted by current generic retry logic |
+| `webhook_timeout_secs` | int | 10 | Positive values override global webhook timeout |
+| `include_raw_segments` | bool | false | Stored; not included by current webhook construction |
 | `default_webhook` | string | - | Fallback webhook URL |
 | **SMS Limits** ||||
 | `sms_burst_limit` | int64 | 0 | Per minute (0 = unlimited) |
@@ -90,7 +92,7 @@ Settings applicable to all client types.
 | `mms_daily_limit` | int64 | 0 | Per day (0 = unlimited) |
 | `mms_monthly_limit` | int64 | 0 | Per month (0 = unlimited) |
 | **Limit Behavior** ||||
-| `limit_both` | bool | false | If true, limit applies to inbound+outbound |
+| `limit_both` | bool | false | Persisted inbound+outbound preference; current enforcement call sites remain outbound-only |
 
 ### Authentication Methods
 
@@ -131,7 +133,7 @@ Phone numbers associated with clients.
 |-------|------|-------------|
 | `id` | uint | Primary key |
 | `client_id` | uint | Foreign key to Client |
-| `number` | string | E.164 format, digits only (e.g., `12505551234`) |
+| `number` | string | Digits after creation-time normalization; full E.164 length is not validated |
 | `carrier` | string | Carrier name for outbound routing |
 | `tag` | string | Organizational tag |
 | `group` | string | Number grouping |
@@ -141,10 +143,13 @@ Phone numbers associated with clients.
 
 ### Number Normalization
 
-Numbers are automatically normalized on creation:
+Numbers are normalized on creation:
 - `+1-250-555-1234` → `12505551234`
 - Leading `+` stripped
 - Non-digit characters removed
+- Full E.164 length is not validated by the direct management API
+
+The admin portal accepts 10–15 digit inputs, truncates 12–15 digit normalized values to their final 11, and rejects longer inputs.
 
 ---
 
@@ -165,11 +170,15 @@ Per-number configuration that overrides ClientSettings.
 | `mms_daily_limit` | int64 | 0 | Per day |
 | `mms_monthly_limit` | int64 | 0 | Per month |
 | **Limit Behavior** ||||
-| `limit_both` | bool | false | Override: apply to inbound too |
+| `limit_both` | bool | false | Persisted inbound+outbound preference; current enforcement remains outbound-only |
 | **Auto-Reply** ||||
 | `auto_reply_enabled` | bool | false | Master per-number auto-reply flag (honours global `AUTO_REPLY_ENABLED` env) |
 | `auto_reply_message` | string | "" | Custom reply body. Empty falls back to `AUTO_REPLY_DEFAULT_MESSAGE` env. |
-| `auto_reply_cooldown_secs` | int | 60 | Per `(from, to)` cooldown to prevent flood-replies |
+| `auto_reply_cooldown_secs` | int | 60 | Per `(from, to)` cooldown; zero/negative values resolve to 60, not no cooldown |
+| **Email Delivery** ||||
+| `email_delivery_enabled` | bool | false | Per-number email flag; effective delivery also requires the global master and SMTP configuration |
+| `email_delivery_addresses` | string | "" | Comma-separated recipient list |
+| `email_delivery_mode` | string | both | `both` preserves normal endpoint delivery; `email_only` suppresses it |
 
 ### Auto-Reply Resolution
 
@@ -180,19 +189,23 @@ configured:
 2. If `auto_reply_enabled=false` on the number's settings, skip.
 3. Use `auto_reply_message` if set; otherwise `AUTO_REPLY_DEFAULT_MESSAGE`.
 4. If neither yields a body, skip (logged at warn).
-5. If `IgnoreStopCmdSending=true` on the destination number, log the inbound
-   attempt but do NOT auto-reply (mirrors carrier-level STOP semantics).
-6. Otherwise: send the auto-reply via the destination number's configured
-   carrier, log both events (`Router.AutoReply.InboundAttempt`,
-   `Router.AutoReply.AutoReplySent`), and suppress normal delivery to the client.
+5. If `IgnoreStopCmdSending=true` on the destination number, skip auto-reply
+   and its own suppression. Normal endpoint delivery proceeds unless
+   independently suppressed by effective `email_only` delivery.
+6. Otherwise, unless the same-number loop guard applies, suppress normal
+   endpoint delivery and attempt the auto-reply via the destination number's
+   configured carrier. Suppression still applies when cooldown or carrier
+   failure prevents the reply.
 
 Cooldown is per `(from, to)` pair; defaults to 60s.
 
 ### Limit Resolution Priority
 
-1. **NumberSettings** (if > 0)
-2. **ClientSettings**
-3. **Unlimited** (default)
+1. **NumberSettings** (if > 0) replaces the corresponding client limit
+2. **ClientSettings** applies when the number limit is zero
+3. **Unlimited** when the effective limit is zero
+
+The limits are not independent cumulative caps. Current checks return early if no client settings row exists. Enforcement calls are outbound-only, but client-level accounting has no direction filter.
 
 ---
 
@@ -205,7 +218,7 @@ Carrier configuration for outbound routing.
 | `id` | uint | Primary key |
 | `name` | string | Unique carrier identifier |
 | `type` | string | Carrier type: `"telnyx"`, `"twilio"`, `"onevoiceplus"` |
-| `username` | string | Encrypted API credentials (e.g., API key, Account SID) |
+| `username` | string | Plaintext API credential/identifier (e.g., Account SID or account label) |
 | `password` | string | Encrypted API credentials (e.g., API secret, Auth Token) |
 | `uuid` | string | Internal UUID for inbound webhook routing |
 | `profile_id` | string | Carrier-specific ID (e.g., Telnyx `messaging_profile_id`) |
@@ -271,7 +284,7 @@ API keys scoped to a client for external application authentication.
 | `key_hash` | string | SHA-256 hash of the raw key (unique) |
 | `key_prefix` | string | First 16 chars for identification |
 | `scopes` | string | Comma-separated: `send`, `batch`, `usage` |
-| `rate_limit` | int | Requests per minute (0 = use client limit) |
+| `rate_limit` | int | HTTP requests per minute; 0 disables the per-key limiter, while client message quotas still apply |
 | `active` | bool | Whether the key is active (default: true) |
 | `expires_at` | *time | Optional expiration timestamp |
 | `last_used_at` | *time | Updated on each authentication |
@@ -289,7 +302,7 @@ Join table scoping an API key to specific client numbers.
 | `id` | uint | Primary key |
 | `api_key_id` | uint | Foreign key to TenantAPIKey |
 | `number_id` | uint | Foreign key to ClientNumber |
-| `number` | string | Denormalized E.164 for fast lookup |
+| `number` | string | Denormalized copy of the stored client number, normally digits-only; no independent E.164 validation |
 
 ---
 
@@ -321,8 +334,9 @@ Tracks a batch message sending job.
 
 Sensitive fields are encrypted at rest using AES-256:
 - `Client.password`
-- `Carrier.username`
 - `Carrier.password`
+
+`Carrier.username` and `Client.username` are stored in plaintext. Client and carrier passwords are decrypted into memory for runtime reuse.
 
 > [!NOTE]
 > `Client.username` is stored in plaintext since it's used as the authentication identifier and lookup key.
@@ -335,6 +349,6 @@ Encryption key is set via `ENCRYPTION_KEY` environment variable.
 ### Password Handling
 
 - Passwords are encrypted before database storage
-- Decrypted into memory on load
-- Password never returned in API responses (json:"-")
+- Decrypted into memory on load for client/webhook and carrier authentication
+- Management responses construct redacted objects and omit passwords; the `Client.Password` model field itself is tagged `json:"password"`, so response-specific redaction is the safeguard
 

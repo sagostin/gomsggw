@@ -3,7 +3,7 @@
 Interactive CLI tool for managing carriers, clients, and phone numbers.
 
 > [!TIP]
-> There is also a browser-based admin panel in [`admin-ui/`](../admin-ui/README.md) that covers the same operations — friendlier for colleagues who don't want to run Python.
+> There is also a browser-based admin panel in [`admin-ui/`](../admin-ui/README.md) for core carrier, client, number, API-key, failover, and session administration. The CLI additionally exposes batch-job inspection; the portal additionally exposes email-delivery configuration. See [Admin Onboarding](../docs/admin_onboarding.md) for the canonical provisioning workflow and current carrier limitations.
 
 ## Setup
 
@@ -44,6 +44,8 @@ python main.py
 📞 Numbers:
   8) List client numbers
   9) Add numbers to client
+  j) Show auto-reply for a number
+  k) Configure auto-reply for a number
 
 🔑 API Keys:
   a) List API keys for client
@@ -70,11 +72,14 @@ python main.py
 
 ### Add Telnyx Carrier
 
+The CLI labels do not match the current backend credential mapping. Prefer the direct API procedure in [Admin Onboarding](../docs/admin_onboarding.md#option-b-add-telnyx-or-onevoiceplus-through-the-admin-api), then restart the gateway. If using this CLI flow, provide a non-empty account label for **API Key** and the actual Telnyx API key for **API Secret** despite its optional label:
+
 ```
 > 2
-Carrier Name: telnyx_prod
+Carrier Name: telnyx
 Carrier Type: 1 (telnyx)
-API Key: KEY123...
+API Key: telnyx-account
+API Secret (optional): replace-with-telnyx-api-key
 ```
 
 ### Create Zultys Client (Legacy)
@@ -85,6 +90,7 @@ Username: zultys_mx
 Password: [auto-generated]
 Display Name: Zultys MX PBX
 Client Type: 1 (legacy)
+Address (IP or hostname, REQUIRED for legacy): 192.0.2.10
 ```
 
 ### Create Bicom Client (Web)
@@ -94,18 +100,15 @@ Client Type: 1 (legacy)
 Username: bicom_pbx
 Client Type: 2 (web)
 
-> 6
-Client: bicom_pbx
-API Format: 2 (bicom)
-Default Webhook: https://bicom/smsservice/connector
+In the admin portal, open **Clients → `bicom_pbx` → Settings** and set both **API format** to `bicom (PBXware)` and **Auth method** to `bearer`. The CLI can set the API format and webhook but currently has no `auth_method` prompt.
 ```
 
 ### Add Numbers
 
 ```
-> 8
+> 9
 Client: zultys_mx
-Carrier: telnyx_prod
+Carrier: telnyx
 Numbers: 12505551234, 12505551235
 ```
 

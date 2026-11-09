@@ -1,6 +1,6 @@
 # Legacy Client Integration
 
-Documentation for integrating legacy systems (SMPP/MM4) with GOMSGGW.
+Documentation for integrating legacy systems (SMPP/MM4) with GOMSGGW. For client/number provisioning and verification, see [Admin Onboarding](admin_onboarding.md).
 
 ---
 
@@ -31,14 +31,14 @@ curl -X POST http://gateway:3000/clients \
     "password": "smpp_password",
     "name": "Zultys MX PBX",
     "type": "legacy",
-    "address": "192.168.1.100",
+    "address": "192.0.2.10",
     "timezone": "America/Vancouver"
   }'
 
 # Response: {"id": 1, "username": "zultys_mx", ...}
 ```
 
-> **Address field**: Required for legacy clients. Supports IP (`192.168.1.100`) or hostname (`mx.zultys.local`). Used for SMPP ACL and MM4 delivery.
+> **Address field**: Required for legacy clients. Supports IP (`192.0.2.10`) or hostname (`mx.zultys.local`). It is used for MM4 source identification and delivery. The current SMPP bind handler does **not** enforce this field as a source-IP ACL; restrict SMPP access with external firewall/security-group rules.
 
 Configure limits (optional):
 
@@ -71,7 +71,7 @@ On the Zultys MX system, configure the SMPP connection:
 | Setting | Value |
 |---------|-------|
 | SMPP Host | `gateway-ip` |
-| SMPP Port | `9550` (or your configured port) |
+| SMPP Port | `2775` (or your configured port) |
 | System ID | `zultys_mx` |
 | Password | `smpp_password` |
 | Bind Type | Transceiver |
@@ -89,9 +89,9 @@ On the Zultys MX system, configure the SMPP connection:
 
 **Outbound (Zultys → Carrier)**:
 1. Zultys sends `submit_sm` PDU via SMPP
-2. Gateway receives and validates
-3. Gateway routes to carrier via REST API
-4. Gateway returns `submit_sm_resp`
+2. Gateway receives the submission and queues it for asynchronous routing
+3. Gateway returns the normal `submit_sm_resp`; this is not final carrier delivery confirmation
+4. Gateway asynchronously checks limits and routes toward the carrier; failures can occur after the SMPP response
 
 **Inbound (Carrier → Zultys)**:
 1. Carrier sends webhook to gateway
@@ -118,7 +118,7 @@ Same configuration as Zultys - create a legacy client and configure PBXware's SM
 
 ### Option 2: REST API Integration (Web Client)
 
-For modern deployments, use the REST API. Note that the client creation endpoint does not accept limits inline — you must call `PUT /clients/{id}/settings` afterwards with the desired `sms_daily_limit` (or other limit fields).
+For modern deployments, use [Direct Integration](direct_integration.md). Note that the client creation endpoint does not accept limits inline — you must call `PUT /clients/{id}/settings` afterwards with the desired `sms_daily_limit` (or other limit fields).
 
 ```bash
 # Create web client (capture the id from the response)
@@ -138,9 +138,11 @@ curl -X PUT http://gateway:3000/clients/5/settings \
   -H "Authorization: Basic $(echo -n 'admin:API_KEY' | base64)" \
   -H "Content-Type: application/json" \
   -d '{
+    "api_format": "bicom",
+    "auth_method": "bearer",
     "sms_daily_limit": 50000,
     "default_webhook": "https://bicom-pbx.local/api/sms/inbound",
-    "webhook_retries": 3
+    "webhook_timeout_secs": 10
   }'
 ```
 
@@ -157,7 +159,8 @@ For any SMPP-compatible system:
   "username": "smpp_client",
   "password": "bind_password",
   "name": "Generic SMPP System",
-  "type": "legacy"
+  "type": "legacy",
+  "address": "192.0.2.10"
 }
 ```
 
@@ -166,7 +169,7 @@ For any SMPP-compatible system:
 | Parameter | Value |
 |-----------|-------|
 | Host | Gateway IP |
-| Port | 9550 (default) |
+| Port | 2775 (default) |
 | System ID | Client username |
 | Password | Client password |
 | System Type | (optional) |
@@ -196,8 +199,12 @@ For MMS support via MM4 protocol:
 | Setting | Value |
 |---------|-------|
 | Host | Gateway IP |
-| Port | 2566 (default) |
+| Port | 2566 in the supplied `sample.env`/Compose configuration; set `MM4_LISTEN` explicitly |
 | Protocol | MM4/SMTP |
+
+### MM4 Delivery Destination
+
+For gateway-to-PBX MM4 delivery, the gateway dials the legacy client's configured `address` on TCP port `25`. That destination port is fixed and is not the gateway's `MM4_LISTEN` value.
 
 ### Supported MM4 Message Types
 
@@ -213,7 +220,7 @@ For MMS support via MM4 protocol:
 
 ```bash
 # Check if SMPP port is listening
-nc -zv gateway-ip 9550
+nc -zv gateway-ip 2775
 
 # Check gateway logs for bind attempts
 grep "HandleBind" /var/log/gomsggw.log

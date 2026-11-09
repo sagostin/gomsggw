@@ -1,10 +1,10 @@
 # Number Management
 
-This document covers number organization, tagging, and multi-tenant support in GOMSGGW.
+This document covers number organization, tagging, and metadata in GOMSGGW. For end-to-end client and number provisioning, see [Admin Onboarding](admin_onboarding.md).
 
 ## Overview
 
-Each `ClientNumber` in GOMSGGW can be enriched with organizational metadata to support complex multi-tenant deployments. This is especially useful for web clients acting as resellers or managing multiple downstream customers.
+Each `ClientNumber` in GOMSGGW can be enriched with organizational metadata. This is useful for reporting and for passing downstream customer identifiers to generic-format webhook consumers. Tags and groups do not create tenant isolation, shared configuration, routing decisions, or group quotas; use separate clients for credential/routing boundaries.
 
 ```mermaid
 graph TD
@@ -68,9 +68,9 @@ Tags are free-form strings. We recommend using a consistent format such as:
 - Hierarchical format (e.g., `org/team/project`)
 - Simple identifiers (e.g., `primary`, `backup`)
 
-### Webhook Integration
+### Generic Webhook Integration
 
-Tags are included in webhook payloads delivered to web clients:
+Tags and groups are included only in generic-format webhook payloads delivered to web clients. Bicom and Telnyx-style webhook payloads omit them:
 
 ```json
 {
@@ -94,10 +94,11 @@ The `Group` field enables logical clustering of numbers.
 
 ### Purpose
 
-- Organize numbers by tenant or customer
-- Apply shared configurations to number sets
-- Enable group-based usage tracking and limits
-- Support multi-tenant architectures
+- Organize numbers by tenant or customer for reporting
+- Pass free-form metadata to generic-format webhook consumers
+- Include group labels in usage responses
+
+Groups are labels only. They do not apply shared configuration, provide group-based limits, or isolate tenants.
 
 ### Multi-Tenant Example
 
@@ -127,18 +128,20 @@ curl -X POST "http://localhost:3000/clients/5/numbers" \
   }'
 ```
 
-### Group-Based Routing
+### Per-Number Webhook Routing
 
-Different numbers in different groups can have different webhook URLs:
+Different numbers can have different webhook URLs. Assign those URLs explicitly; the group label itself does not select a route:
 
 ```
 tenant_acme → https://reseller.com/webhooks/acme
 tenant_globex → https://reseller.com/webhooks/globex
 ```
 
-This enables the reseller to route messages to tenant-specific endpoints.
+This enables the reseller to route messages to tenant-specific endpoints through each number's explicit `webhook` field, not through the group value itself.
 
 ---
+
+For portal-based number assignment and lifecycle, see [Admin Onboarding](admin_onboarding.md#7-assign-numbers-to-the-client).
 
 ## Per-Number Carrier Mapping
 
@@ -149,6 +152,10 @@ Each number explicitly maps to a carrier for outbound routing.
 - Route different numbers through different carriers
 - Optimize for cost, coverage, or capabilities
 - Support number portability scenarios
+
+### Number Normalization
+
+The direct management API removes the leading `+` and all non-digit characters. It does not enforce full E.164 length validation. The admin portal separately accepts 10–15 digit inputs, prefixes `1` to 10 digits, truncates 12–15 digit inputs to their final 11, and rejects longer inputs; see [Admin Onboarding](admin_onboarding.md#7-assign-numbers-to-the-client).
 
 ### Example Configuration
 
@@ -213,8 +220,8 @@ Unlimited
 
 | Entity | Limit | Effect |
 |--------|-------|--------|
-| Client.Settings.sms_daily_limit | 10000 | Max 10k messages across all numbers |
-| Number.Settings.sms_daily_limit | 500 | Max 500 messages from this number |
+| Client.Settings.sms_daily_limit | 10000 | Used when the number's corresponding limit is zero |
+| Number.Settings.sms_daily_limit | 500 | Replaces the 10000 client limit for this number's daily SMS check |
 | Number (no settings) | 0 | Inherits client limit (10k shared) |
 
 ### Configuration
@@ -234,11 +241,13 @@ curl -X PUT "http://localhost:3000/numbers/7/settings" \
 
 ### Enforcement
 
-Both limits are checked independently:
-1. **Number check**: Is this specific number over its limit?
-2. **Client check**: Is the client over their global limit?
+For each message type and period, the gateway selects one effective limit:
 
-If either check fails, the message is rejected.
+1. A positive number limit replaces the corresponding client limit.
+2. Otherwise, the client limit applies.
+3. A zero effective limit means unlimited.
+
+The client limit is not checked again as an additional cap after a number override. Current enforcement calls are outbound-only, but client-level accounting has no direction filter. Checks return early when no client settings row exists, so create client settings before relying on number-only limits.
 
 See [Usage Limits](./usage_limits.md) for detailed limit enforcement logic.
 
@@ -258,16 +267,19 @@ accept text messages — please call us instead."
 
 - Fires on **carrier→client** inbound AND **client→client** inbound whose
   destination number is configured.
+- With `ignore_stop_cmd_sending=true`, auto-reply and its own suppression are
+  skipped. Normal endpoint delivery proceeds unless independently suppressed
+  by effective `email_only` delivery.
+- Otherwise, effective auto-reply suppresses normal endpoint delivery even
+  when cooldown prevents a reply or the carrier send fails, unless the
+  same-number loop guard applies.
 - The auto-reply is sent via the **destination number's configured carrier**
   (the same carrier that would normally send outbound from that number).
-- The original inbound is **suppressed from normal delivery** to the client
-  (i.e. webhook / SMPP / MM4 delivery is skipped — the number "didn't accept"
-  the message).
 - For MMS inbound, the auto-reply is sent as an **SMS** (auto-MMS is unreliable
   across carriers; an SMS rejection note is the practical fallback).
-- Both events are logged under the `Router.AutoReply` log category:
-  - `InboundAttempt` — captures the original message we did not deliver.
-  - `WouldAutoReply` / `SendingAutoReply` / `AutoReplySent` — captures the reply.
+- Events are logged under the `Router.AutoReply` log category:
+  - `InboundAttempt` — captures the original message.
+  - `WouldAutoReply` / `SendingAutoReply` / `AutoReplySent` — captures the reply path.
 
 ### Required Setup
 
@@ -294,8 +306,7 @@ curl -X PUT http://gateway:3000/numbers/42/auto-reply \
   }'
 ```
 
-After this, anyone texting +12505550100 (the firm's number) gets the rejection
-SMS back, and the inbound is NOT delivered to the firm's webhook / PBX.
+After this, when auto-reply is effective, STOP is not set, and the same-number loop guard does not apply, normal client delivery is suppressed. A sender may still receive no reply when cooldown applies or the carrier send fails; check logs rather than treating configuration as proof of each reply.
 
 ### Full Curl Sequence (find → configure → verify)
 
@@ -304,8 +315,8 @@ SMS back, and the inbound is NOT delivered to the firm's webhook / PBX.
 AUTO_REPLY_ENABLED=true
 AUTO_REPLY_DEFAULT_MESSAGE="This number does not accept text messages. Please call us instead."
 
-# 1. Find the number's DB id (note the "id" field of each entry in "numbers")
-curl -u admin:$API_KEY http://gateway:3000/clients/7 | jq '.numbers[] | {id, number, settings}'
+# 1. Find the number's DB id (note the "id" field in each array entry)
+curl -u admin:$API_KEY http://gateway:3000/clients/7/numbers | jq '.[] | {id, number, settings}'
 
 # 2. Enable + customize on the specific number (id=42)
 curl -X PUT http://gateway:3000/numbers/42/auto-reply \
@@ -337,21 +348,16 @@ curl http://gateway:3000/numbers/42/auto-reply \
 ```
 
 Returns `effective_enabled` and `effective_message` after merging the per-number
-settings with the env vars — useful for verifying the gate without sending a
-test SMS.
+settings with the env vars — useful for verifying the configuration gate without sending a
+test SMS. It does not prove that a particular inbound will produce a reply; outside the same-number loop guard, cooldown and carrier failures can still prevent it while normal delivery remains suppressed.
 
 ### STOP Semantics
 
-If the destination number has `ignore_stop_cmd_sending=true`, auto-reply is
-**logged but never sent**. STOP is normally handled upstream by carriers, but
-this provides a belt-and-braces gate so we never auto-respond to a STOP'd
-texter.
+If the destination number has `ignore_stop_cmd_sending=true`, auto-reply and its own suppression are skipped; normal endpoint delivery proceeds unless independently suppressed by effective `email_only` delivery. Otherwise, effective auto-reply suppresses normal endpoint delivery even if cooldown or carrier failure prevents the reply, unless the same-number loop guard applies.
 
 ### Cooldown
 
-`auto_reply_cooldown_secs` (default 60s) is a per `(from, to)` throttle so a
-spammy texter can't trigger a flood of auto-replies and matching log lines.
-Set to `0` to disable cooldown.
+`auto_reply_cooldown_secs` defaults to 60 seconds. The current runtime treats zero and negative values as the 60-second default despite the portal label saying `0 = none`; use a positive value to choose an interval. Cooldown is a per `(from, to)` throttle and resets on restart.
 
 ---
 
@@ -436,11 +442,11 @@ The same fields (`email_delivery_enabled`, `email_delivery_addresses`,
 ### Webhook Management
 
 - Use HTTPS endpoints exclusively
-- Implement webhook signature verification
+- Verify the client Basic/Bearer Authorization scheme and credential documented in [Direct Integration](direct_integration.md#authentication-to-your-endpoint)
 - Design for idempotency (handle duplicate deliveries)
 
 ### Number Limits
 
-- Set client limits as a safety net
-- Use number limits for tenant-specific quotas
-- Monitor usage via the stats API
+- Remember that a positive number limit replaces the corresponding client limit rather than adding another cap
+- Create client settings before relying on number-only limits
+- Monitor usage via `/messages/usage`, not the live-session stats endpoint

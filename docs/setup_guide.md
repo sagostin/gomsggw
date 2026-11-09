@@ -2,11 +2,16 @@
 
 Complete guide for deploying GOMSGGW and interacting with its API key, batch sending, and messaging features.
 
+For current end-to-end workflows, use:
+
+- [Admin Onboarding](admin_onboarding.md) for carriers, clients, numbers, credentials, verification, and maintenance.
+- [Direct Integration](direct_integration.md) for web-client REST and webhook integration.
+
 ---
 
 ## Prerequisites
 
-- **Go 1.21+** compiled gateway binary (or Docker image)
+- **Go 1.22+** compiled gateway binary (or Docker image)
 - **PostgreSQL** database
 - **Python 3.9+** for the CLI management tool
 - Required environment variables (see [Configuration](configuration.md))
@@ -27,12 +32,14 @@ export POSTGRES_DB=gomsggw
 
 # Security
 export ENCRYPTION_KEY=your-32-byte-encryption-key
+export API_KEY=your_admin_api_key
 
-# Web Server
+# Web Server and MM4 listener
 export WEB_LISTEN=0.0.0.0:3000
+export MM4_LISTEN=0.0.0.0:2566
 
 # Optional: Logging (Loki)
-export LOKI_ENABLED=true
+export LOKI_ENABLED=false
 export LOKI_URL=http://loki:3100/loki/api/v1/push
 export LOKI_USERNAME=
 export LOKI_PASSWORD=
@@ -58,6 +65,8 @@ cd scripts/
 pip install -r requirements.txt
 
 # Set admin credentials
+# Root Compose from the host: export MSGGW_BASE_URL=http://localhost
+# Direct binary/default listener:
 export MSGGW_BASE_URL=http://localhost:3000
 export MSGGW_API_KEY=your_admin_api_key
 
@@ -67,59 +76,25 @@ python main.py
 
 ---
 
-## Setup Workflow
+## Provisioning Workflow
 
-### Step 1: Create a Carrier
+Use [Admin Onboarding](admin_onboarding.md) as the canonical procedure. In summary:
 
-```
-> 2  (Add carrier)
-Carrier Name: telnyx_prod
-Choose type: 1 (telnyx)
-API Key: your_telnyx_api_key
-```
+1. Create a supported carrier with its exact route-compatible name (`twilio`, `telnyx`, or `onevoiceplus`).
+2. Restart the gateway so outbound carrier routes are registered; a reload alone is insufficient.
+3. Create a `web` or `legacy` client and save its credential securely.
+4. Configure client settings separately from client creation.
+5. Add and verify locally assigned numbers.
+6. For a web client, issue a least-privilege tenant API key and save the raw key immediately.
+7. Verify the configuration and run controlled customer/carrier tests.
 
-### Step 2: Create a Client
-
-```
-> 5  (Create client)
-Username: acme_app
-Type: 2 (web)
-Display Name: Acme Corp
-```
-
-Save the generated password — it's shown only once.
-
-### Step 3: Add Numbers
-
-```
-> 9  (Add numbers)
-Client: acme_app
-Carrier: telnyx_prod
-Numbers: 12505551234, 12505555678
-```
-
-### Step 4: Create API Keys
-
-```
-> b  (Create API key)
-Client: acme_app
-Key Name: Production App
-Scopes: send,batch,usage
-Expires: 90 days
-Number restriction: (blank for all)
-```
-
-> **⚠️ Save the raw key immediately** — it's displayed only once and stored hashed.
-
-### Step 5: Reload
-
-```
-> r  (Reload all)
-```
+The portal and ordinary client/number APIs update runtime state immediately. Reload is primarily for out-of-band database changes, not a substitute for the carrier restart above.
 
 ---
 
 ## Interacting with the API
+
+See [Direct Integration](direct_integration.md) for the complete web-client workflow, including response semantics, webhooks, history, and troubleshooting.
 
 ### Authentication Methods
 
@@ -129,14 +104,20 @@ Number restriction: (blank for all)
 | API Key | `Authorization: Bearer gw_live_...` | External app integration |
 | Admin Key | `Authorization: Basic base64(apikey:KEY)` | CLI/admin operations |
 
+Set the tenant key used by the examples below:
+
+```bash
+export MSGGW_TENANT_KEY="replace-with-raw-gw_live-key"
+```
+
 > [!TIP]
-> For day-to-day admin work, use the web-based **admin control panel** in [`admin-ui/`](../admin-ui/README.md) instead of curl or the Python CLI — it takes the gateway URL and the `API_KEY` and covers carriers, clients, numbers, API keys, failovers, and SMPP status.
+> For day-to-day admin work, use the web-based **admin control panel** in [`admin-ui/`](../admin-ui/README.md) instead of curl or the Python CLI — it takes the gateway URL and the `API_KEY` and covers carriers, clients, numbers, API keys, failovers, and legacy session status.
 
 ### Send a Single Message
 
 ```bash
 curl -X POST http://gateway:3000/messages/send \
-  -H "Authorization: Bearer gw_live_a1b2c3d4..." \
+  -H "Authorization: Bearer ${MSGGW_TENANT_KEY}" \
   -H "Content-Type: application/json" \
   -d '{
     "from": "+12505551234",
@@ -149,7 +130,7 @@ curl -X POST http://gateway:3000/messages/send \
 
 ```bash
 curl -X POST http://gateway:3000/messages/batch \
-  -H "Authorization: Bearer gw_live_a1b2c3d4..." \
+  -H "Authorization: Bearer ${MSGGW_TENANT_KEY}" \
   -H "Content-Type: application/json" \
   -d '{
     "from": "+12505551234",
@@ -168,7 +149,7 @@ curl -X POST http://gateway:3000/messages/batch \
 
 ```bash
 curl http://gateway:3000/messages/batch/{job_id} \
-  -H "Authorization: Bearer gw_live_a1b2c3d4..."
+  -H "Authorization: Bearer ${MSGGW_TENANT_KEY}"
 ```
 
 ### List Messages in a Batch
@@ -176,18 +157,18 @@ curl http://gateway:3000/messages/batch/{job_id} \
 ```bash
 # All messages
 curl http://gateway:3000/messages/batch/{job_id}/messages \
-  -H "Authorization: Bearer gw_live_a1b2c3d4..."
+  -H "Authorization: Bearer ${MSGGW_TENANT_KEY}"
 
 # Filter by status
 curl "http://gateway:3000/messages/batch/{job_id}/messages?status=queued" \
-  -H "Authorization: Bearer gw_live_a1b2c3d4..."
+  -H "Authorization: Bearer ${MSGGW_TENANT_KEY}"
 ```
 
 ### Cancel a Queued Message
 
 ```bash
 curl -X DELETE http://gateway:3000/messages/batch/{job_id}/messages/{msg_id} \
-  -H "Authorization: Bearer gw_live_a1b2c3d4..."
+  -H "Authorization: Bearer ${MSGGW_TENANT_KEY}"
 ```
 
 Returns `200` if cancelled, `409` if already sent/failed.
@@ -196,7 +177,7 @@ Returns `200` if cancelled, `409` if already sent/failed.
 
 ```bash
 curl http://gateway:3000/messages/usage \
-  -H "Authorization: Bearer gw_live_a1b2c3d4..."
+  -H "Authorization: Bearer ${MSGGW_TENANT_KEY}"
 ```
 
 ---
@@ -241,8 +222,8 @@ curl -X DELETE http://gateway:3000/clients/{id}/api-keys/{key_id} \
 📡 Carriers:        📋 Clients:          📞 Numbers:
   1) List carriers    3) List clients      8) List numbers
   2) Add carrier      4) Show details      9) Add numbers
-                      5) Create client
-                      6) Update settings
+                      5) Create client     j) Show auto-reply
+                      6) Update settings   k) Configure auto-reply
                       7) Change password
 
 🔑 API Keys:        📦 Batch Jobs:       🔄 Failover:
@@ -264,8 +245,8 @@ curl -X DELETE http://gateway:3000/clients/{id}/api-keys/{key_id} \
 | Scope | Endpoints Permitted |
 |-------|-------------------|
 | `send` | `POST /messages/send`, `POST /messages` |
-| `batch` | `POST /messages/batch`, `GET /messages/batch/*` |
-| `usage` | `GET /messages/usage` |
+| `batch` | `POST /messages/batch`, `POST /messages/batch/check`, and all batch list/detail/item reads and cancellation operations |
+| `usage` | `GET /messages/usage`, `GET /messages/history` |
 
 Keys without a required scope receive `403 Forbidden`.
 

@@ -1,6 +1,6 @@
 # API Reference
 
-Complete reference for all GOMSGGW API endpoints.
+Complete reference for all GOMSGGW API endpoints. For task-oriented workflows, see [Admin Onboarding](admin_onboarding.md) and [Direct Integration](direct_integration.md).
 
 ---
 
@@ -45,7 +45,7 @@ curl -H "Authorization: Bearer gw_live_your_api_key_here" ...
 
 API keys support number-level scoping and permission scopes (`send`, `batch`, `usage`). See [API Keys](api_keys.md) for setup details.
 
-**Rate Limiting**: API keys with a non-zero `rate_limit` are enforced at the specified requests-per-minute. Exceeding the limit returns `429 Too Many Requests`.
+**Rate Limiting**: API keys with a positive `rate_limit` are enforced at the specified requests-per-minute. Exceeding the limit returns `429 Too Many Requests`. Zero disables the per-key HTTP limiter; client message quotas still apply.
 
 ---
 
@@ -85,9 +85,11 @@ List all carriers (admin auth).
 **Response**:
 ```json
 [
-  {"id": 1, "name": "Telnyx", "type": "telnyx", "active": true}
+  {"id": 1, "name": "telnyx", "type": "telnyx", "username": "", "password": "", "uuid": ""}
 ]
 ```
+
+Create/list responses emit `username`, `password`, and `uuid` as empty strings rather than exposing usable values. `profile_id` is always omitted from these redacted responses, including when stored nonempty. Use the exact carrier name `twilio`, `telnyx`, or `onevoiceplus` for outbound route compatibility, and restart the gateway after creation. The management handler currently continues after validation errors, so always provide every required field and inspect for an unintended row after an invalid submission.
 
 ---
 
@@ -97,10 +99,10 @@ Add a carrier (admin auth).
 **Request**:
 ```json
 {
-  "name": "Telnyx Production",
+  "name": "telnyx",
   "type": "telnyx",
-  "username": "api_key",
-  "password": "api_secret",
+  "username": "telnyx-account",
+  "password": "replace-with-telnyx-api-key",
   "profile_id": "40016c5f-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
 }
 ```
@@ -110,9 +112,9 @@ Add a carrier (admin auth).
 **OneVoicePlus Example:**
 ```json
 {
-  "name": "Telus OVP",
+  "name": "onevoiceplus",
   "type": "onevoiceplus",
-  "username": "admin",
+  "username": "onevoiceplus-account",
   "password": "your-X-TELUS-SDF-Developer-Key"
 }
 ```
@@ -121,7 +123,7 @@ Add a carrier (admin auth).
 ---
 
 ### POST /carriers/reload
-Reload carriers from database (admin auth).
+Reload carrier lookup maps from the database (admin auth). This does not rebuild the outbound router's route list; restart after carrier creation or outbound handler/credential replacement.
 
 **Response**: `200 OK`
 
@@ -178,6 +180,27 @@ Create a client (admin auth).
 
 ---
 
+### PATCH /clients/{id}
+Update a client's `name`, `type`, or `address` (admin auth). Partial updates are supported. Username, timezone, and log privacy are not editable through this route.
+
+**Request**:
+```json
+{
+  "name": "Renamed Application",
+  "type": "web",
+  "address": ""
+}
+```
+
+A legacy client must retain a non-empty address. Type must be `legacy` or `web`.
+
+---
+
+### DELETE /clients/{id}
+Delete a client (admin auth). This is destructive and non-transactional. Current cleanup explicitly handles the client, its numbers, and number settings, but does not explicitly remove every related API-key, failover, batch, history, or media record.
+
+---
+
 ### PATCH /clients/{id}/password
 Update client password (admin auth). Password is write-only and never returned.
 
@@ -231,7 +254,29 @@ Add a number to a client (admin auth).
 }
 ```
 
-> Numbers are automatically normalized to E.164 format (`12505551234`).
+> Number creation strips the leading `+` and other non-digit characters (`12505551234`). It does not perform full E.164 length validation. The admin portal separately accepts 10–15 digit inputs and truncates 12–15 digit values to their final 11; inputs longer than 15 digits are invalid. See [Admin Onboarding](admin_onboarding.md#7-assign-numbers-to-the-client).
+
+---
+
+### PUT /clients/{id}/numbers/{number_id}
+Update number properties (admin auth). The number must belong to the path client. Partial fields include `carrier`, `tag`, `group`, `webhook`, `ignore_stop_cmd_sending`, auto-reply fields, and email-delivery fields.
+
+**Request**:
+```json
+{
+  "carrier": "telnyx",
+  "tag": "support",
+  "group": "acme-main",
+  "webhook": "https://app.example.com/inbound"
+}
+```
+
+The phone number and owning client cannot be changed through this route. Carrier existence is not validated on update.
+
+---
+
+### DELETE /clients/{id}/numbers/{number_id}
+Remove a local number assignment (admin auth). This does not release the DID at the carrier or clean up API-key scope join rows automatically.
 
 ---
 
@@ -280,6 +325,8 @@ Update client settings (admin auth). Partial updates supported.
 
 **auth_method options**: `basic` (default), `bearer`  
 **api_format options**: `generic` (default), `bicom`, `telnyx`
+
+`disable_message_splitting`, `webhook_retries`, and `include_raw_segments` are persisted but not consumed by current webhook/retry construction. A positive `webhook_timeout_secs` is honored. The persisted `limit_both` flag does not currently enable inbound enforcement.
 
 **Response**:
 ```json
@@ -347,10 +394,17 @@ The expected request format depends on the client's `api_format` setting.
 }
 ```
 
-**Success Response** (202 Accepted):
+**Generic/Telnyx-style Success Response** (202 Accepted):
 ```json
 {"status": "queued", "id": "abc123-def456"}
 ```
+
+**Bicom Success Response** (200 OK):
+```json
+{"status": "success", "message": ""}
+```
+
+`POST /messages` is an alias of `POST /messages/send`. Queueing is asynchronous acceptance, not final carrier delivery.
 
 **Rate Limit Response** (429 Too Many Requests):
 ```json
@@ -410,7 +464,7 @@ Check current usage and limits (client auth).
 }
 ```
 
-> The `direction` field indicates outbound-only counting by default. Set `limit_both: true` on number settings to count both directions.
+> The per-number `direction` field indicates outbound-only usage display. Client-level usage and enforcement accounting are direction-unfiltered; `limit_both` does not add inbound enforcement calls.
 
 ---
 
@@ -545,17 +599,17 @@ The top-level `online`/`ip` fields describe the SMPP bind; the `mm4` object desc
 ---
 
 ### GET /numbers/{id}/settings
-Get the per-number settings (admin auth). Response mirrors `NumberSettings` — `sms_burst_limit`, `sms_daily_limit`, `sms_monthly_limit`, `mms_burst_limit`, `mms_daily_limit`, `mms_monthly_limit`, `limit_both`. A value of `0` means "inherit from the client".
+Get the complete per-number settings (admin auth). Response mirrors `NumberSettings`, including the six limit fields, `limit_both`, `auto_reply_enabled`, `auto_reply_message`, `auto_reply_cooldown_secs`, `email_delivery_enabled`, `email_delivery_addresses`, and `email_delivery_mode`. For the six limit fields only, zero means "inherit from the client". If no settings exist, the response contains `message: "No settings configured for this number"`.
 
 ---
 
 ### PUT /numbers/{id}/settings
-Update per-number settings (admin auth). Partial updates are supported. Same fields as `GET`, plus the auto-reply fields described in `/numbers/{id}/auto-reply`.
+Update per-number settings (admin auth). Partial updates are supported. Fields include the six limit fields, `limit_both`, auto-reply fields, and email-delivery fields. A positive number limit replaces the corresponding client limit; zero inherits it. Current checks return early when no client settings row exists. Enforcement calls are outbound-only, but client-level accounting has no direction filter.
 
 ---
 
 ### GET /numbers/{id}/auto-reply
-Get the resolved auto-reply configuration for a number (admin auth). The response merges per-number settings with the gateway-level `AUTO_REPLY_ENABLED` env var.
+Get the resolved auto-reply configuration for a number (admin auth). The response merges per-number settings with the gateway-level `AUTO_REPLY_ENABLED` env var. Resolved `cooldown_secs` and runtime cooldown use 60 seconds when the stored value is zero or negative, despite the portal label saying `0 = none`.
 
 **Response**:
 ```json
@@ -575,9 +629,9 @@ Get the resolved auto-reply configuration for a number (admin auth). The respons
 
 - `master_enabled` — `AUTO_REPLY_ENABLED` env var. When `false`, `effective_enabled` is `false` regardless of `enabled`.
 - `enabled` — per-number flag as stored.
-- `effective_enabled` — final verdict after merging `master_enabled` × `enabled` × `suppressed_by_stop`.
-- `effective_message` — the body the gateway would actually send (per-number message, or env default if the per-number message is empty).
-- `suppressed_by_stop` — `true` if the destination number has `ignore_stop_cmd_sending=true`; auto-reply is logged but never sent in this case.
+- `effective_enabled` — final configuration gate after requiring the master, stored enablement, a nonempty resolved message, and no STOP suppression. It does not prove each attempted reply is sent.
+- `effective_message` — configured body available for an attempted reply. STOP, the same-number loop guard, cooldown, and carrier failure can prevent sending.
+- `suppressed_by_stop` — `true` if the destination number has `ignore_stop_cmd_sending=true`; auto-reply and its own suppression are skipped, although effective `email_only` can independently suppress normal delivery. Without STOP and outside the same-number loop guard, effective auto-reply suppresses normal delivery even if cooldown or carrier failure prevents the reply.
 
 ---
 
@@ -607,7 +661,30 @@ All fields are optional (partial update).
 }
 ```
 
-The same fields can also be set via `PUT /clients/{id}/numbers/{number_id}` (`auto_reply_enabled`, `auto_reply_message`, `auto_reply_cooldown_secs`) — both endpoints stay in sync.
+The same fields can also be set via `PUT /clients/{id}/numbers/{number_id}` (`auto_reply_enabled`, `auto_reply_message`, `auto_reply_cooldown_secs`). Use the dedicated auto-reply endpoint to verify resolved master/STOP status.
+
+---
+
+### GET /numbers/{id}/email-delivery
+Get resolved email-delivery configuration (admin auth). The response includes `master_enabled`, `smtp_configured`, the stored `enabled`, `effective_enabled`, `addresses`, `effective_addresses`, and `mode`.
+
+Effective delivery requires the global email master, SMTP host/from configuration, per-number enablement, and at least one valid recipient.
+
+---
+
+### PUT /numbers/{id}/email-delivery
+Update email delivery (admin auth). Creates `NumberSettings` lazily if missing.
+
+**Request**:
+```json
+{
+  "enabled": true,
+  "addresses": "ops@example.com, alerts@example.com",
+  "mode": "both"
+}
+```
+
+All fields are optional. `mode` must be `both` or `email_only`. Email sending is asynchronous and has no retry.
 
 ---
 
@@ -765,9 +842,11 @@ Cancel a `pending` or `queued` message. Requires `batch` scope. Returns `409` if
 ## Carrier Webhooks
 
 ### POST /inbound/{carrier}
-Receive inbound messages from carriers.
+Receive inbound messages from carriers without admin authentication. `{carrier}` is the generated `Carrier.UUID`, not the carrier name, type, or numeric ID.
 
-Each carrier has its own payload format. The gateway normalizes and routes them.
+Current carrier create/list responses emit an empty UUID string, so an operator must retrieve the stored value from the persisted carrier record or another out-of-band record. No Twilio signature, Telnyx signature, shared-secret, or source-IP verification is currently implemented. See [Admin Onboarding](admin_onboarding.md#configure-the-carrier-inbound-callback).
+
+Each supported carrier has its own payload format. The gateway normalizes and routes it.
 
 ---
 
@@ -797,9 +876,12 @@ GET /media/a1b2c3d4-e5f6-7890-abcd-ef1234567890
 When messages are received for web clients, they're delivered via HTTP POST to the configured webhook.
 
 ### Webhook Resolution Order
+After optional email/auto-reply processing (which can suppress normal endpoint delivery):
 1. Number-specific `webhook` field
 2. Client `default_webhook` setting
 3. Error if neither configured
+
+Destination client and number matching use substring comparisons rather than strict E.164 equality; keep stored numbers complete and unique.
 
 ### Inbound SMS Payload
 ```json
@@ -835,14 +917,21 @@ When messages are received for web clients, they're delivered via HTTP POST to t
 ```
 
 ### Webhook Authentication
-Webhooks include Basic Auth header using client credentials:
+Generic and Telnyx-style webhooks include Basic client credentials:
 ```
 Authorization: Basic <base64(username:password)>
 ```
 
+Bicom webhooks instead include:
+```
+Authorization: Bearer <base64(username:password)>
+```
+
+Tenant API keys are not used for outbound webhook authentication.
+
 ### Expected Response
 - `2xx` - Success, message delivered
-- `4xx/5xx` - Failure, will retry based on `webhook_retries` setting
+- After Go's default redirect handling, a final `3xx/4xx/5xx` response or request failure enters the current generic retry path: up to three retries with a ten-second sleep; `webhook_retries` does not tune it
 
 ---
 

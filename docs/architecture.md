@@ -34,7 +34,7 @@ graph TB
     
     subgraph "GOMSGGW"
         direction TB
-        SMPP[SMPP Server<br/>Port 9550]
+        SMPP[SMPP Server<br/>Port 2775]
         MM4[MM4 Server<br/>Port 2566]
         WEB[Web Server<br/>Port 3000]
         
@@ -270,10 +270,10 @@ Media normalization pipeline for MMS content.
 
 **Capabilities:**
 - Image: Resize, compress, format conversion
-- Video: Transcode to H.264, size optimization
-- Audio: Convert to MP3/AMR
+- Video: 3GP output with H.263 video and copied audio in the active path
+- Audio: Convert to MP3
 
-For detailed transcoding documentation, see [Transcoding](./transcoding.md).
+For current REST media behavior and asynchronous failure semantics, see [Direct Integration](direct_integration.md#media-fields).
 
 ### ConvoManager (`convo.go`)
 
@@ -489,8 +489,8 @@ Modern API-based integrations.
 
 **Characteristics:**
 - HTTP-based, stateless connections
-- Configurable message handling
-- Optional transcoding bypass
+- Configurable API/authentication formats
+- MMS transcoding through the MM4 media pipeline
 - Rich JSON payloads
 
 See [Web Clients](./web_clients.md) for details.
@@ -499,6 +499,8 @@ See [Web Clients](./web_clients.md) for details.
 
 ## Related Documentation
 
+- [Admin Onboarding](./admin_onboarding.md) - Operator provisioning and lifecycle
+- [Direct Integration](./direct_integration.md) - Web-client integration workflow
 - [Data Models](./data_models.md) - Database schema
 - [API Reference](./api_reference.md) - REST endpoints
 - [API Keys](./api_keys.md) - Tenant API key management

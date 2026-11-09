@@ -9,6 +9,8 @@ Complete documentation for the GOMSGGW messaging gateway.
 | Document | Description |
 |----------|-------------|
 | [API Reference](api_reference.md) | All REST API endpoints |
+| [Admin Onboarding](admin_onboarding.md) | Portal-first client, carrier, number, and credential provisioning |
+| [Direct Integration](direct_integration.md) | Web-client REST, webhook, verification, and troubleshooting |
 | [Setup Guide](setup_guide.md) | Setup procedure & interaction examples |
 | [Web Clients](web_clients.md) | REST API & webhook integration |
 | [API Keys](api_keys.md) | Tenant API keys for external apps |
@@ -30,12 +32,14 @@ Complete documentation for the GOMSGGW messaging gateway.
 ## Getting Started
 
 ### For Web Applications
-→ [Web Clients Guide](web_clients.md)
+→ [Direct Integration Guide](direct_integration.md)
+→ [Web Clients Reference](web_clients.md)
 
 ### For Zultys / Legacy PBX
 → [Legacy Clients Guide](legacy_clients.md)
 
 ### For Administrators
+→ [Admin Onboarding](admin_onboarding.md)
 → [Admin Control Panel](../admin-ui/README.md) — web UI for carriers, clients, numbers, API keys, failovers
 → [API Reference](api_reference.md)
 → [Configuration](configuration.md)
@@ -50,12 +54,14 @@ Complete documentation for the GOMSGGW messaging gateway.
 # Create legacy client
 curl -X POST http://gateway:3000/clients \
   -H "Authorization: Basic $(echo -n 'admin:API_KEY' | base64)" \
+  -H "Content-Type: application/json" \
   -d '{"username":"zultys","password":"smpp_pass","type":"legacy","address":"192.168.1.100"}'
 # Response: {"id": 1, ...}
 
 # Add number (use ID from response)
 curl -X POST http://gateway:3000/clients/1/numbers \
   -H "Authorization: Basic $(echo -n 'admin:API_KEY' | base64)" \
+  -H "Content-Type: application/json" \
   -d '{"number":"+12505551234","carrier":"telnyx"}'
 ```
 
@@ -64,18 +70,27 @@ curl -X POST http://gateway:3000/clients/1/numbers \
 # Create web client
 curl -X POST http://gateway:3000/clients \
   -H "Authorization: Basic $(echo -n 'admin:API_KEY' | base64)" \
+  -H "Content-Type: application/json" \
   -d '{"username":"bicom","password":"api_key","type":"web"}'
 # Response: {"id": 2, ...}
 
-# Configure webhook (use ID from response)
+# Configure webhook and Bearer client auth (use ID from response)
 curl -X PUT http://gateway:3000/clients/2/settings \
   -H "Authorization: Basic $(echo -n 'admin:API_KEY' | base64)" \
-  -d '{"api_format":"bicom","default_webhook":"https://bicom/smsservice/connector"}'
+  -H "Content-Type: application/json" \
+  -d '{"api_format":"bicom","auth_method":"bearer","default_webhook":"https://bicom/smsservice/connector"}'
+
+# Assign a different number to this client
+curl -X POST http://gateway:3000/clients/2/numbers \
+  -H "Authorization: Basic $(echo -n 'admin:API_KEY' | base64)" \
+  -H "Content-Type: application/json" \
+  -d '{"number":"+12025550101","carrier":"telnyx"}'
 ```
 
 ### Send SMS (Web Client)
 ```bash
 curl -X POST http://gateway:3000/messages/send \
-  -H "Authorization: Basic $(echo -n 'client:password' | base64)" \
-  -d '{"from":"+12505551234","to":"+14155559876","text":"Hello!"}'
+  -H "Authorization: Bearer $(echo -n 'bicom:api_key' | base64)" \
+  -H "Content-Type: application/json" \
+  -d '{"from":"+12025550101","to":"+12025550199","text":"Hello!"}'
 ```

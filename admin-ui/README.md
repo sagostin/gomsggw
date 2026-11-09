@@ -3,6 +3,10 @@
 Browser-based admin portal for the GOMSGGW gateway — a replacement for the
 `scripts/main.py` CLI. Built with Vue 3 + Vite + TypeScript + Tailwind CSS.
 
+For the complete operator workflow, including carrier restart requirements,
+credential boundaries, verification, and current portal limitations, see
+[Admin Onboarding](../docs/admin_onboarding.md).
+
 ## Features
 
 - **Connect screen** — enter the gateway API URL and the admin master key
@@ -13,15 +17,19 @@ Browser-based admin portal for the GOMSGGW gateway — a replacement for the
 - **Clients** — searchable list, create (legacy/web, auto-password generator),
   delete, change password.
 - **Client detail**
-  - *Numbers* — list, bulk add with E.164/NANP normalization and per-number
+  - *Numbers* — list, bulk add with NANP-oriented normalization and per-number
     progress, edit carrier/tag/group/webhook, delete, per-number **and**
-    bulk (multi-select) auto-reply configuration.
+    bulk (multi-select) auto-reply configuration. Accepted 12–15 digit input
+    is truncated to its final 11 digits; input longer than 15 digits is invalid.
   - *Settings* — API format, auth method, webhook config, SMS/MMS usage limits.
   - *API Keys* — list, create (scopes, rate limit, expiry, number scoping;
     raw key shown once), revoke.
-  - *Failover* — list with online status, add/edit/remove, priority editing.
-  - *SMPP Status* — primary session + failover online states.
-- **Carriers** — list, create (telnyx/twilio/bandwidth/plivo), reload.
+  - *Failover* — legacy SMPP failover list with online status, add/remove, and priority editing.
+  - *Legacy Status* — primary SMPP/MM4 sessions + failover SMPP online states.
+- **Carriers** — list, create, reload. The backend supports `twilio`, `telnyx`,
+  and `onevoiceplus`; the form's `bandwidth` and `plivo` choices are not
+  supported. Telnyx has a current credential-label mismatch, and OneVoicePlus
+  requires the admin API. See the operator guide before adding a carrier.
 
 ## Local development
 

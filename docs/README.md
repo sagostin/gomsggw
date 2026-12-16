@@ -20,7 +20,7 @@ Complete documentation for the GOMSGGW messaging gateway.
 | [Usage Limits](usage_limits.md) | Quota management |
 | [Number Management](number_management.md) | Phone number configuration |
 | [Transcoding](transcoding.md) | MMS media processing |
-| [Backup & Restore](backup.md) | Backups, automation, restore |
+| [Backup & Restore](backup.md) | Local-first backups, cron/systemd scheduling, borg, recovery |
 | [Migration](migration.md) | Database migration from encrypted usernames |
 | [Configuration](configuration.md) | Environment variables |
 | [Deployment](deployment.md) | Docker and production setup |

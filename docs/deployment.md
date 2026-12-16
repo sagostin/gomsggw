@@ -300,7 +300,12 @@ docker-compose exec postgres psql -U smsgw -c "SELECT 1"
 
 ## Backup & Recovery
 
-See [Backup & Restore Guide](backup.md) for full setup, automation, and restore procedures.
+Backups are local-only by default; FTP offsite upload is opt-in. Schedule
+`scripts/backup.sh` with cron or a systemd timer, and layer borg (or similar)
+on top of the completed runs for offsite copies.
+
+See [Backup & Restore Guide](backup.md) for setup, scheduling, borg, and
+restore procedures.
 
 ---
 
@@ -310,6 +315,6 @@ After deployment, continue with [Admin Onboarding](admin_onboarding.md) for carr
 
 1. **Use HTTPS** - Put behind nginx/traefik with TLS
 2. **Firewall** - Restrict SMPP/MM4 to known IPs
-3. **Backups** - Enable scheduled backups with FTP offsite
+3. **Backups** - Schedule `scripts/backup.sh` locally, then replicate `completed/` offsite (borg recommended; FTP is opt-in and plaintext)
 4. **Monitoring** - Export Prometheus metrics to Grafana
 5. **Log aggregation** - Set `LOKI_ENABLED=true` only when a Loki service is configured; `sample.env` enables it by default

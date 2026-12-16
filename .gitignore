@@ -10,6 +10,9 @@ zultys-smpp-mm4
 postgres_data/
 transcode/
 
+# Backup runs (scripts/backup.sh default location) — contains secrets
+backups/
+
 # Python cache (scripts/)
 __pycache__/
 *.pyc

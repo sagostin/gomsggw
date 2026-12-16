@@ -607,6 +607,157 @@ TWILIO_API_BASE=https://api.twilio.com/2010-04-01
 
 ---
 
+## Backup Settings
+
+Used only by `scripts/backup.sh` and `scripts/restore.sh` — the gateway binary
+never reads these. See [Backup & Restore](backup.md) for procedures,
+scheduling, and recovery.
+
+Backups are **local-only by default**; FTP offsite upload is opt-in.
+
+### BACKUP_LOCAL_DIR
+
+**Default**: `<repo>/backups` (resolved relative to the scripts, not the working directory)
+
+Root directory for backups. Each run is staged in `<dir>/tmp/<TIMESTAMP>/` and
+published atomically into `<dir>/completed/<TIMESTAMP>/`. Point borg at
+`completed/`, never at `tmp/`, and do not set this to a borg repository path.
+
+The default lives inside the application directory so a fresh checkout works
+with no setup, and is already excluded by `.gitignore` and `.dockerignore`.
+
+**Must be an absolute path** if set — relative paths are rejected, because
+cron runs with a different working directory and would otherwise write backups
+somewhere unexpected.
+
+```bash
+# unset (default): <repo>/backups
+BACKUP_LOCAL_DIR=/var/backups/gomsggw
+```
+
+### BACKUP_RETENTION_DAYS
+
+**Default**: `7`
+
+Delete completed runs older than N days. Must be a non-negative integer.
+`0` disables pruning entirely — use it when `borg prune` owns retention.
+
+```bash
+BACKUP_RETENTION_DAYS=7
+```
+
+### BACKUP_TMP_RETENTION_HOURS
+
+**Default**: `24`
+
+Delete staging directories older than N hours, cleaning up after crashed runs.
+Set to `0` to disable.
+
+```bash
+BACKUP_TMP_RETENTION_HOURS=24
+```
+
+### BACKUP_ENCRYPT_ENABLED
+
+**Default**: `false`
+
+Encrypt the `.env` copy inside each run with AES-256-CBC. The database dump is
+never encrypted by the script. Leave this off when borg encrypts the
+repository.
+
+```bash
+BACKUP_ENCRYPT_ENABLED=false
+```
+
+### BACKUP_ENCRYPT_KEY
+
+**Required**: only when `BACKUP_ENCRYPT_ENABLED=true`
+
+Passphrase for the encrypted `.env` copy. The script fails fast if encryption
+is enabled without a key. Losing this key makes encrypted `.env` backups
+unrecoverable.
+
+```bash
+BACKUP_ENCRYPT_KEY=your-32-character-key
+```
+
+### BACKUP_FTP_ENABLED
+
+**Default**: `false`
+
+Upload each published run to an FTP server. Upload failures are non-fatal — the
+local run stays intact and the script exits `3`. Prefer borg, FTPS, or SFTP:
+plain FTP sends credentials and backup contents in cleartext.
+
+```bash
+BACKUP_FTP_ENABLED=false
+```
+
+### BACKUP_FTP_HOST / BACKUP_FTP_PORT / BACKUP_FTP_USER / BACKUP_FTP_PASSWORD / BACKUP_FTP_DIR
+
+**Defaults**: host/user/password empty, port `21`, dir `/gomsggw`
+
+FTP connection details, required only when `BACKUP_FTP_ENABLED=true`. The
+script refuses to start if upload is enabled without a host and user.
+
+```bash
+BACKUP_FTP_HOST=ftp.example.com
+BACKUP_FTP_PORT=21
+BACKUP_FTP_USER=backup_user
+BACKUP_FTP_PASSWORD=secure_password
+BACKUP_FTP_DIR=/gomsggw
+```
+
+### BACKUP_FTP_DEBUG
+
+**Default**: `false`
+
+Enable protocol-level FTP logging. Can expose credentials in the log — use
+only while diagnosing a connection problem.
+
+```bash
+BACKUP_FTP_DEBUG=false
+```
+
+### BACKUP_PG_MODE
+
+**Default**: `auto`
+
+How the scripts reach `pg_dump`/`psql`:
+
+| Value | Behaviour |
+|-------|-----------|
+| `auto` | Uses `BACKUP_PG_CONTAINER` if set; else a running container named `$POSTGRES_HOST`, `postgres`, or `gomsggw-db`; else a local `pg_dump` |
+| `docker` | Requires `BACKUP_PG_CONTAINER` |
+| `local` | Requires a `pg_dump`/`psql` binary on `PATH` |
+
+```bash
+BACKUP_PG_MODE=auto
+```
+
+### BACKUP_PG_CONTAINER
+
+**Default**: unset
+
+Container name for `docker` mode, or to pin the container in `auto` mode.
+
+```bash
+BACKUP_PG_CONTAINER=gomsggw-db
+```
+
+### BACKUP_PG_CONTAINER_PORT
+
+**Default**: `5432`
+
+Port **inside** the container — not the host-mapped port from
+`docker-compose.yml`.
+
+```bash
+BACKUP_PG_CONTAINER_PORT=5432
+```
+
+---
+
 ## Sample Configuration
 
 Complete `.env` example:

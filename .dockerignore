@@ -19,5 +19,8 @@ migration/
 *.backup
 *.bak
 
+# Backup runs (scripts/backup.sh default location) — must never enter the image
+backups/
+
 # Admin panel has its own Dockerfile
 admin-ui/

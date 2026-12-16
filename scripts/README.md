@@ -5,6 +5,20 @@ Interactive CLI tool for managing carriers, clients, and phone numbers.
 > [!TIP]
 > There is also a browser-based admin panel in [`admin-ui/`](../admin-ui/README.md) for core carrier, client, number, API-key, failover, and session administration. The CLI additionally exposes batch-job inspection; the portal additionally exposes email-delivery configuration. See [Admin Onboarding](../docs/admin_onboarding.md) for the canonical provisioning workflow and current carrier limitations.
 
+## Backup & Restore Scripts
+
+This directory also contains the backup tooling, which is independent of the
+Python CLI below:
+
+| Script | Purpose |
+|--------|---------|
+| [`backup.sh`](backup.sh) | Dump PostgreSQL + `.env` into a verified, atomically published run directory |
+| [`restore.sh`](restore.sh) | List, verify, and restore a run (with an `ENCRYPTION_KEY` mismatch guard) |
+
+Backups are local-only by default; FTP offsite upload is opt-in. See
+[Backup & Restore](../docs/backup.md) for configuration, cron/systemd
+scheduling, borg integration, and the recovery runbook.
+
 ## Setup
 
 ```bash

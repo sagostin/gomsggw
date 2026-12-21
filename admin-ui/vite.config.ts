@@ -4,7 +4,7 @@ import { defineConfig } from 'vite'
 
 // Paths the gateway admin API serves. In dev these are proxied to the
 // gateway so the SPA and API share an origin (no CORS needed).
-const API_PREFIXES = ['/clients', '/carriers', '/numbers', '/stats']
+const API_PREFIXES = ['/clients', '/carriers', '/numbers', '/stats', '/admin']
 
 const gatewayTarget = process.env.GATEWAY_URL || 'http://localhost:3000'
 

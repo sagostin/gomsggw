@@ -51,6 +51,11 @@ type Gateway struct {
 	EncryptionKey string // PSK for encryption/decryption
 	// AckTracker for carrier acknowledgments.
 	ConvoManager *ConvoManager
+	// Ops holds live operational state (event feed, carrier health) for the admin portal.
+	Ops *OpsState
+	// sessionEvents feeds the single writer that saves SessionEvents in order.
+	sessionEvents     chan *SessionEvent
+	sessionEventsOnce sync.Once
 
 	// Auto-reply master controls (env-driven)
 	AutoReplyEnabled    bool   // AUTO_REPLY_ENABLED — global kill switch
@@ -96,6 +101,12 @@ type MsgRecord struct {
 	TranscodedSizeBytes  int
 	MediaCount           int
 	TranscodingPerformed bool
+
+	// Delivery outcome (empty Status means MsgStatusSent)
+	Status           string
+	StatusReason     string
+	CarrierMsgID     string // carrier's message ID, used to match delivery reports
+	FailoverClientID *uint  // set when delivery went to a failover client
 }
 
 func getPostgresDSN() string {
@@ -204,7 +215,10 @@ func NewGateway() (*Gateway, error) {
 			ClientMsgChan:  make(chan MsgQueueItem),
 			CarrierMsgChan: make(chan MsgQueueItem),
 		},
-		MsgRecordChan: make(chan MsgRecord),
+		// Buffered so a burst of rejected or failed messages (each now writes a
+		// record) doesn't stall the router on the single DB writer. Delivery
+		// reports retry for ~20s, which covers a backlog clearing.
+		MsgRecordChan: make(chan MsgRecord, 1000),
 		Clients:       make(map[string]*Client),
 		Numbers:       make(map[string]*ClientNumber),
 		APIKeys:       make(map[string]*TenantAPIKey),
@@ -228,6 +242,7 @@ func NewGateway() (*Gateway, error) {
 	}
 
 	gateway.ConvoManager = NewConvoManager()
+	gateway.Ops = NewOpsState()
 
 	gateway.Router.gateway = gateway
 

@@ -24,6 +24,7 @@ type Route struct {
 
 type Router struct {
 	gateway          *Gateway
+	routesMu         sync.RWMutex // guards Routes, which carrier reloads replace at runtime
 	Routes           []*Route
 	ClientMsgChan    chan MsgQueueItem
 	CarrierMsgChan   chan MsgQueueItem
@@ -104,6 +105,8 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 			"logID": m.LogID,
 			"from":  m.From,
 		}))
+		router.gateway.Ops.AddEvent(OpsEvent{Level: OpsLevelError, Category: OpsCategoryMessage, LogID: m.LogID, Number: m.From,
+			Message: fmt.Sprintf("%s rejected: sender %s is not assigned to any client", m.Type, m.From)})
 		return
 	}
 	// If both client lookups fail, log and return.
@@ -113,6 +116,8 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 			"logID": m.LogID,
 			"from":  m.From,
 		}))
+		router.gateway.Ops.AddEvent(OpsEvent{Level: OpsLevelError, Category: OpsCategoryMessage, LogID: m.LogID, Number: m.To, Carrier: m.SourceCarrier,
+			Message: fmt.Sprintf("inbound %s dropped: destination %s is not assigned to any client", m.Type, m.To)})
 		return
 	}
 
@@ -135,6 +140,8 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 				"msgType":   msgType,
 			}))
 			// Drop the message
+			router.recordOutcome(m, deliveryCtx{from: fromClient, to: toClient, senderOnly: true},
+				MsgStatusRejected, limitResult.Message)
 			return
 		}
 	}
@@ -250,10 +257,9 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 	// Process based on message type
 	switch m.Type {
 	case MsgQueueItemType.SMS:
-		// Calculate SMS encoding, segment count, and byte length for records
+		// Encoding and segment count for the routing debug log (records compute their own)
 		smsEncoding := GetSMSEncoding(m.message)
 		smsSegments := GetSMSSegmentCount(m.message)
-		smsBytesLength := len([]byte(m.message))
 
 		// Debug: Log which path we're taking
 		routePath := "CARRIER"
@@ -302,6 +308,8 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 						"to":       m.To,
 						"logID":    m.LogID,
 					}))
+					router.recordOutcome(m, deliveryCtx{from: fromClient, to: toClient, deliveryMethod: "webhook"},
+						MsgStatusFailed, "no webhook configured for number or client")
 					return
 				}
 
@@ -312,9 +320,8 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 						"url":      webhookURL,
 						"logID":    m.LogID,
 					}, err))
-					// Retry logic?
-					if m.Retry("failed to dispatch webhook", retryChan) {
-					}
+					router.retryOrFail(m, "webhook delivery failed: "+err.Error(), retryChan,
+						deliveryCtx{from: fromClient, to: toClient, deliveryMethod: "webhook"})
 					return
 				}
 
@@ -330,41 +337,7 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 					},
 				))
 
-				internal := (fromClient != nil && toClient != nil)
-				fromClientType := "carrier"
-				carrierName := m.SourceCarrier // Source carrier for inbound from carrier
-				if fromClient != nil {
-					fromClientType = fromClient.Type
-					carrierName = "" // No carrier for client-to-client
-					router.gateway.MsgRecordChan <- MsgRecord{
-						MsgQueueItem:        *m,
-						Carrier:             "", // Client-to-client, no carrier
-						ClientID:            fromClient.ID,
-						Internal:            internal,
-						Direction:           "outbound",
-						FromClientType:      fromClientType,
-						ToClientType:        "web",
-						DeliveryMethod:      "webhook",
-						Encoding:            smsEncoding,
-						TotalSegments:       smsSegments,
-						OriginalBytesLength: smsBytesLength,
-						SourceIP:            m.SourceIP,
-					}
-				}
-				router.gateway.MsgRecordChan <- MsgRecord{
-					MsgQueueItem:        *m,
-					Carrier:             carrierName, // Source carrier if from carrier, empty if from client
-					ClientID:            toClient.ID,
-					Internal:            internal,
-					Direction:           "inbound",
-					FromClientType:      fromClientType,
-					ToClientType:        "web",
-					DeliveryMethod:      "webhook",
-					Encoding:            smsEncoding,
-					TotalSegments:       smsSegments,
-					OriginalBytesLength: smsBytesLength,
-					SourceIP:            m.SourceIP,
-				}
+				router.recordOutcome(m, deliveryCtx{from: fromClient, to: toClient, deliveryMethod: "webhook"}, MsgStatusSent, "")
 				return
 			}
 
@@ -401,8 +374,7 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 						"toClient": toClient.Username,
 						"logID":    m.LogID,
 					}, fbErr))
-					if m.Retry("no SMPP session available (primary or failover)", retryChan) {
-					}
+					router.retryOrFail(m, "no SMPP session available (client and failovers offline)", retryChan, deliveryCtx{from: fromClient, to: toClient, deliveryMethod: "smpp"})
 					return
 				}
 
@@ -415,8 +387,7 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 						"fallbackClient": fallbackClient.Username,
 						"logID":          m.LogID,
 					}, err))
-					if m.Retry("failover session lookup failed", retryChan) {
-					}
+					router.retryOrFail(m, "failover client "+fallbackClient.Username+" has no SMPP session", retryChan, deliveryCtx{from: fromClient, to: toClient, deliveryMethod: "smpp"})
 					return
 				}
 			}
@@ -464,8 +435,7 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 						"logID":    m.LogID,
 						"msg":      m,
 					}, sendErr))
-					if m.Retry("failed to send SMPP", retryChan) {
-					}
+					router.retryOrFail(m, "SMPP send failed: "+sendErr.Error(), retryChan, deliveryCtx{from: fromClient, to: toClient, deliveryMethod: "smpp"})
 					return
 				}
 			}
@@ -486,45 +456,20 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 			))
 
 			// Record the successful send
-			internal := (fromClient != nil && toClient != nil)
-			fromClientType := "carrier"
-			carrierName := m.SourceCarrier // Source carrier for inbound from carrier
-			if fromClient != nil {
-				fromClientType = fromClient.Type
-				carrierName = "" // No carrier for client-to-client
-				router.gateway.MsgRecordChan <- MsgRecord{
-					MsgQueueItem:        *m,
-					Carrier:             "",
-					ClientID:            fromClient.ID,
-					Internal:            internal,
-					Direction:           "outbound",
-					FromClientType:      fromClientType,
-					ToClientType:        "legacy",
-					DeliveryMethod:      "smpp",
-					Encoding:            smsEncoding,
-					TotalSegments:       smsSegments,
-					OriginalBytesLength: smsBytesLength,
-					SourceIP:            m.SourceIP,
-				}
+			smppDelivery := deliveryCtx{from: fromClient, to: toClient, deliveryMethod: "smpp"}
+			if deliveryClient.ID != toClient.ID {
+				failoverID := deliveryClient.ID
+				smppDelivery.failoverClientID = &failoverID
 			}
-			if toClient != nil {
-				router.gateway.MsgRecordChan <- MsgRecord{
-					MsgQueueItem:        *m,
-					Carrier:             carrierName,
-					ClientID:            toClient.ID,
-					Internal:            internal,
-					Direction:           "inbound",
-					FromClientType:      fromClientType,
-					ToClientType:        "legacy",
-					DeliveryMethod:      "smpp",
-					Encoding:            smsEncoding,
-					TotalSegments:       smsSegments,
-					OriginalBytesLength: smsBytesLength,
-					SourceIP:            m.SourceIP,
-				}
-			}
+			router.recordOutcome(m, smppDelivery, MsgStatusSent, "")
 		} else {
 			carrier, _ := router.gateway.getClientCarrier(m.From)
+			carrierDelivery := deliveryCtx{from: fromClient, carrier: carrier, deliveryMethod: "carrier_api"}
+			if carrier == "" {
+				router.recordOutcome(m, carrierDelivery, MsgStatusFailed, "no carrier assigned to sender number "+m.From)
+			} else if router.gateway.Router.findRouteByName("carrier", carrier) == nil {
+				router.recordOutcome(m, carrierDelivery, MsgStatusFailed, fmt.Sprintf("carrier %q is not loaded", carrier))
+			}
 			if carrier != "" {
 				// add to outbound carrier queue
 				route := router.gateway.Router.findRouteByName("carrier", carrier)
@@ -533,6 +478,7 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 					if err != nil {
 
 						if ackID == "STOP_MESSAGE" {
+							router.recordOutcome(m, carrierDelivery, MsgStatusFailed, "blocked: recipient has opted out (STOP)")
 							msg := &MsgQueueItem{
 								To:              m.From,
 								From:            m.To,
@@ -559,7 +505,8 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 									"logID":  m.LogID,
 								}, err,
 							))
-							if m.Retry("failed to send SMPP to carrier", retryChan) {
+							router.gateway.Ops.CarrierFailure(carrier, err)
+							if router.retryOrFail(m, "carrier send failed: "+err.Error(), retryChan, carrierDelivery) {
 								// todo send error message back to sender if it is a found client as the sender
 								msg := &MsgQueueItem{
 									To:              m.From,
@@ -602,22 +549,9 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 					// Do NOT release the queue yet.
 					processingSuccessful = true
 
-					if fromClient != nil {
-						router.gateway.MsgRecordChan <- MsgRecord{
-							MsgQueueItem:        *m,
-							Carrier:             carrier,
-							ClientID:            fromClient.ID,
-							Internal:            false,
-							Direction:           "outbound",
-							FromClientType:      fromClient.Type,
-							ToClientType:        "carrier",
-							DeliveryMethod:      "carrier_api",
-							Encoding:            smsEncoding,
-							TotalSegments:       smsSegments,
-							OriginalBytesLength: smsBytesLength,
-							SourceIP:            m.SourceIP,
-						}
-					}
+					router.gateway.Ops.CarrierSuccess(carrier)
+					carrierDelivery.carrierMsgID = ackID
+					router.recordOutcome(m, carrierDelivery, MsgStatusSent, "")
 					/*if m.Delivery != nil {
 						err = m.Delivery.Ack(false)
 					}*/
@@ -650,6 +584,8 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 						"to":       m.To,
 						"logID":    m.LogID,
 					}))
+					router.recordOutcome(m, deliveryCtx{from: fromClient, to: toClient, deliveryMethod: "webhook"},
+						MsgStatusFailed, "no webhook configured for number or client")
 					return
 				}
 
@@ -660,8 +596,8 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 						"url":      webhookURL,
 						"logID":    m.LogID,
 					}, err))
-					if m.Retry("failed to dispatch MMS webhook", retryChan) {
-					}
+					router.retryOrFail(m, "webhook delivery failed: "+err.Error(), retryChan,
+						deliveryCtx{from: fromClient, to: toClient, deliveryMethod: "webhook"})
 					return
 				}
 
@@ -678,39 +614,7 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 					},
 				))
 
-				internal := (fromClient != nil && toClient != nil)
-				fromClientType := "carrier"
-				carrierName := m.SourceCarrier // Source carrier for inbound from carrier
-				if fromClient != nil {
-					fromClientType = fromClient.Type
-					carrierName = "" // No carrier for client-to-client
-					router.gateway.MsgRecordChan <- MsgRecord{
-						MsgQueueItem:      *m,
-						Carrier:           "",
-						ClientID:          fromClient.ID,
-						Internal:          internal,
-						Direction:         "outbound",
-						FromClientType:    fromClientType,
-						ToClientType:      "web",
-						DeliveryMethod:    "webhook",
-						MediaCount:        len(m.files),
-						OriginalSizeBytes: m.OriginalSizeBytes,
-						SourceIP:          m.SourceIP,
-					}
-				}
-				router.gateway.MsgRecordChan <- MsgRecord{
-					MsgQueueItem:      *m,
-					Carrier:           carrierName,
-					ClientID:          toClient.ID,
-					Internal:          internal,
-					Direction:         "inbound",
-					FromClientType:    fromClientType,
-					ToClientType:      "web",
-					DeliveryMethod:    "webhook",
-					MediaCount:        len(m.files),
-					OriginalSizeBytes: m.OriginalSizeBytes,
-					SourceIP:          m.SourceIP,
-				}
+				router.recordOutcome(m, deliveryCtx{from: fromClient, to: toClient, deliveryMethod: "webhook"}, MsgStatusSent, "")
 				return
 			}
 
@@ -720,49 +624,15 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 					"toClient": toClient.Username,
 					"logID":    m.LogID,
 				}, err))
-				if m.Retry("failed to send MM4", retryChan) {
-					// todo send error message back to sender if it is a found client as the sender
-				}
+				router.retryOrFail(m, "MM4 send failed: "+err.Error(), retryChan,
+					deliveryCtx{from: fromClient, to: toClient, deliveryMethod: "mm4"})
 				return
 			}
-			internal := (fromClient != nil && toClient != nil)
-			fromClientType := "carrier"
-			carrierName := m.SourceCarrier // Source carrier for inbound from carrier
-			if fromClient != nil {
-				fromClientType = fromClient.Type
-				carrierName = "" // No carrier for client-to-client
-				router.gateway.MsgRecordChan <- MsgRecord{
-					MsgQueueItem:      *m,
-					Carrier:           "",
-					ClientID:          fromClient.ID,
-					Internal:          internal,
-					Direction:         "outbound",
-					FromClientType:    fromClientType,
-					ToClientType:      "legacy",
-					DeliveryMethod:    "mm4",
-					MediaCount:        len(m.files),
-					OriginalSizeBytes: m.OriginalSizeBytes,
-					SourceIP:          m.SourceIP,
-				}
-			}
-			if toClient != nil {
-				router.gateway.MsgRecordChan <- MsgRecord{
-					MsgQueueItem:      *m,
-					Carrier:           carrierName,
-					ClientID:          toClient.ID,
-					Internal:          internal,
-					Direction:         "inbound",
-					FromClientType:    fromClientType,
-					ToClientType:      "legacy",
-					DeliveryMethod:    "mm4",
-					MediaCount:        len(m.files),
-					OriginalSizeBytes: m.OriginalSizeBytes,
-					SourceIP:          m.SourceIP,
-				}
-			}
+			router.recordOutcome(m, deliveryCtx{from: fromClient, to: toClient, deliveryMethod: "mm4"}, MsgStatusSent, "")
 		} else {
 			// For MMS, if no client is found, try routing via carrier
 			carrier, _ := router.gateway.getClientCarrier(m.From)
+			carrierDelivery := deliveryCtx{from: fromClient, carrier: carrier, deliveryMethod: "carrier_api"}
 			if carrier != "" {
 				// add to outbound carrier queue
 				route := router.gateway.Router.findRouteByName("carrier", carrier)
@@ -771,6 +641,7 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 					if err != nil {
 
 						if ackID == "STOP_MESSAGE" {
+							router.recordOutcome(m, carrierDelivery, MsgStatusFailed, "blocked: recipient has opted out (STOP)")
 							msg := &MsgQueueItem{
 								To:              m.From,
 								From:            m.To,
@@ -798,7 +669,8 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 								}, err,
 							))
 
-							if m.Retry("failed to send MMS to carrier", retryChan) {
+							router.gateway.Ops.CarrierFailure(carrier, err)
+							if router.retryOrFail(m, "carrier send failed: "+err.Error(), retryChan, carrierDelivery) {
 								msg := &MsgQueueItem{
 									To:              m.From,
 									From:            m.To,
@@ -832,21 +704,9 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 						}, nil,
 					))
 
-					if fromClient != nil {
-						router.gateway.MsgRecordChan <- MsgRecord{
-							MsgQueueItem:      *m,
-							Carrier:           carrier,
-							ClientID:          fromClient.ID,
-							Internal:          false,
-							Direction:         "outbound",
-							FromClientType:    fromClient.Type,
-							ToClientType:      "carrier",
-							DeliveryMethod:    "carrier_api",
-							MediaCount:        len(m.files),
-							OriginalSizeBytes: m.OriginalSizeBytes,
-							SourceIP:          m.SourceIP,
-						}
-					}
+					router.gateway.Ops.CarrierSuccess(carrier)
+					carrierDelivery.carrierMsgID = ackID
+					router.recordOutcome(m, carrierDelivery, MsgStatusSent, "")
 					return
 
 				}
@@ -872,16 +732,42 @@ func (router *Router) processMessage(m *MsgQueueItem, origin string) {
 					"logID":  m.LogID,
 				},
 			))
+			reason := "no carrier assigned to sender number " + m.From
+			if carrier != "" {
+				reason = fmt.Sprintf("carrier %q is not loaded", carrier)
+			}
+			router.recordOutcome(m, carrierDelivery, MsgStatusFailed, reason)
 			return
 		}
 	}
 }
 
 func (router *Router) AddRoute(routeType, endpoint string, handler CarrierHandler) {
+	router.routesMu.Lock()
+	defer router.routesMu.Unlock()
 	router.Routes = append(router.Routes, &Route{Type: routeType, Endpoint: endpoint, Handler: handler})
 }
 
+// ReplaceCarrierRoutes swaps all carrier routes for the given handlers, so
+// carrier changes take effect without a restart. Non-carrier routes are kept.
+func (router *Router) ReplaceCarrierRoutes(handlers map[string]CarrierHandler) {
+	router.routesMu.Lock()
+	defer router.routesMu.Unlock()
+	routes := make([]*Route, 0, len(router.Routes)+len(handlers))
+	for _, r := range router.Routes {
+		if r.Type != "carrier" {
+			routes = append(routes, r)
+		}
+	}
+	for _, h := range handlers {
+		routes = append(routes, &Route{Type: "carrier", Endpoint: h.Name(), Handler: h})
+	}
+	router.Routes = routes
+}
+
 func (router *Router) findRouteByName(routeType, routeName string) *Route {
+	router.routesMu.RLock()
+	defer router.routesMu.RUnlock()
 	for _, route := range router.Routes {
 		if route.Type == routeType && route.Endpoint == routeName {
 			return route
@@ -1381,8 +1267,12 @@ func (router *Router) sendAutoReply(text string, original *MsgQueueItem) bool {
 			},
 			err,
 		))
+		router.gateway.Ops.CarrierFailure(carrier, err)
+		router.gateway.Ops.AddEvent(OpsEvent{Level: OpsLevelError, Category: OpsCategoryMessage, LogID: original.LogID,
+			Number: reply.From, Carrier: carrier, Message: "auto-reply send failed: " + err.Error()})
 		return false
 	}
+	router.gateway.Ops.CarrierSuccess(carrier)
 
 	lm.SendLog(lm.BuildLog(
 		"Router.AutoReply",
@@ -1412,6 +1302,7 @@ func (router *Router) sendAutoReply(text string, original *MsgQueueItem) bool {
 			Encoding:            encoding,
 			TotalSegments:       segments,
 			OriginalBytesLength: len([]byte(text)),
+			CarrierMsgID:        ackID,
 		}
 	}
 	return true

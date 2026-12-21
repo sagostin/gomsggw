@@ -11,6 +11,7 @@ const route = useRoute()
 
 const baseUrl = ref('')
 const apiKey = ref('')
+const operator = ref(auth.operator)
 const showKey = ref(false)
 const testing = ref(false)
 const error = ref('')
@@ -23,7 +24,7 @@ async function connect() {
   }
   testing.value = true
   try {
-    auth.connect(baseUrl.value, apiKey.value)
+    auth.connect(baseUrl.value, apiKey.value, operator.value)
     // Validate credentials before letting the user in.
     await getStats()
     const redirect = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
@@ -56,6 +57,22 @@ async function connect() {
           <p class="mt-1 text-xs text-slate-600">
             Leave blank when this panel is served behind the bundled nginx proxy.
           </p>
+        </div>
+
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-400" for="operator">
+            Your name <span class="text-slate-600">(optional)</span>
+          </label>
+          <input
+            id="operator"
+            v-model="operator"
+            type="text"
+            autocomplete="name"
+            maxlength="64"
+            placeholder="e.g. Dana"
+            class="w-full rounded-md border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-600 focus:border-indigo-500 focus:outline-none"
+          />
+          <p class="mt-1 text-xs text-slate-600">Shown in the activity log next to changes you make. Left blank, they show as “admin”.</p>
         </div>
 
         <div>

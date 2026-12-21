@@ -6,6 +6,10 @@ export const router = createRouter({
   routes: [
     { path: '/connect', name: 'connect', component: () => import('../views/ConnectView.vue'), meta: { public: true } },
     { path: '/', name: 'dashboard', component: () => import('../views/DashboardView.vue') },
+    { path: '/messages', name: 'messages', component: () => import('../views/MessagesView.vue') },
+    { path: '/live', name: 'live', component: () => import('../views/LiveView.vue') },
+    { path: '/check', name: 'check', component: () => import('../views/NumberCheckView.vue') },
+    { path: '/activity', name: 'activity', component: () => import('../views/ActivityView.vue') },
     { path: '/carriers', name: 'carriers', component: () => import('../views/CarriersView.vue') },
     { path: '/clients', name: 'clients', component: () => import('../views/ClientsView.vue') },
     { path: '/clients/:id', name: 'client-detail', component: () => import('../views/ClientDetailView.vue'), props: true },

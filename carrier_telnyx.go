@@ -100,6 +100,18 @@ func (h *TelnyxHandler) Inbound(c iris.Context) error {
 		if webhookPayload.Data.EventType == "message.sent" {
 			h.gateway.ConvoManager.HandleCarrierAck(webhookPayload.Data.Payload.ID, h.gateway.Router)
 		}
+		// Final delivery report: record delivered/failed against the message.
+		if webhookPayload.Data.EventType == "message.finalized" {
+			p := webhookPayload.Data.Payload
+			recipientStatus := p.To[0].Status
+			if final := telnyxFinalStatus(recipientStatus); final != "" {
+				reason := ""
+				if final == MsgStatusFailed {
+					reason = telnyxErrorReason(recipientStatus, p.Errors)
+				}
+				h.gateway.ApplyCarrierStatus(h.carrier.Name, p.ID, final, reason)
+			}
+		}
 		c.StatusCode(http.StatusOK)
 		return nil
 	}

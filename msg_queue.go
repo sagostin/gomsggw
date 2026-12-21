@@ -51,7 +51,7 @@ func (msg *MsgQueueItem) Retry(err string, queue chan MsgQueueItem) bool {
 		return false
 	}
 
-	if msg.Delivery.RetryCount >= 3 {
+	if msg.Delivery.RetryCount >= 3 { // keep in sync with Router.retryOrFail
 		// discard if already tried 3 times
 
 		// this will return true on discard, but we want to send the copy of the message pointer to a "failure"

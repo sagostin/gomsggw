@@ -164,7 +164,12 @@ SERVER_ID=gateway-east-1
 
 **Default**: (empty)
 
-Public base URL of the gateway, used to build absolute `/media/{token}` URLs that get sent to carriers for outbound MMS. If unset, carriers receive relative URLs and media delivery will fail.
+Public base URL of the gateway. It's used for:
+- absolute `/media/{token}` URLs sent to carriers for outbound MMS. If unset, carriers receive relative URLs and media delivery fails.
+- the Twilio `StatusCallback` URL (`{SERVER_ADDRESS}/inbound/{carrier uuid}`), so Twilio reports `delivered`/`failed` per message. If unset, no callback is requested and Twilio messages stay `sent`.
+- the absolute `inbound_url` shown for each carrier in `GET /carriers`.
+
+Telnyx delivery reports (`message.finalized`) arrive through the messaging profile's webhook, which already points at the carrier's inbound URL.
 
 ```bash
 SERVER_ADDRESS=https://sms.example.com
@@ -332,6 +337,16 @@ Optional Basic Auth credentials for Loki. Most local Loki installations leave th
 ```bash
 LOKI_USERNAME=
 LOKI_PASSWORD=
+```
+
+### LOG_SEARCH_URL_TEMPLATE
+
+**Default**: (empty)
+
+The link template for "view logs" in the admin portal. Every `{log_id}` is replaced with the message's log ID, and the result is returned as `log_link` by `GET /admin/messages/{log_id}`. Point it at Grafana Explore (Loki) or any log search that accepts the ID in the URL. Leave it unset to hide the link.
+
+```bash
+LOG_SEARCH_URL_TEMPLATE=https://grafana.example.com/explore?left=%7B%22queries%22:%5B%7B%22expr%22:%22%7Bjob%3D%5C%22gomsggw%5C%22%7D%20%7C%3D%20%5C%22{log_id}%5C%22%22%7D%5D%7D
 ```
 
 ---
@@ -812,7 +827,7 @@ TRANSCODE_TEMP_PATH=/tmp/gomsggw/transcode
 
 ---
 
-For operator use of these reload operations and carrier restart requirements, see [Admin Onboarding](admin_onboarding.md#reload-versus-restart).
+For operator use of these reload operations, see [Admin Onboarding](admin_onboarding.md#reload-versus-restart).
 
 ## Runtime Reload
 
@@ -832,7 +847,7 @@ Reloads all clients and numbers from the database.
 POST /carriers/reload
 ```
 
-Reloads carrier lookup maps from the database. It does not rebuild the outbound router's carrier route list. Restart the gateway after adding a carrier or replacing its outbound handler/credentials.
+Reloads carriers from the database and rebuilds the outbound carrier routes. Creating, updating or deleting a carrier through the API already does this.
 
 > [!NOTE]
-> Core server settings (ports, database connection, encryption key) require a full restart to take effect. New outbound carrier routes also require a restart. See [Admin Onboarding](admin_onboarding.md#reload-versus-restart).
+> Core server settings (ports, database connection, encryption key) require a full restart to take effect. Carrier changes do not. See [Admin Onboarding](admin_onboarding.md#reload-versus-restart).

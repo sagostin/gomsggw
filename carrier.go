@@ -101,6 +101,26 @@ func (gateway *Gateway) loadCarriers() error {
 	return nil
 }
 
+// supportedCarrierTypes are the types loadCarriers can build a handler for.
+var supportedCarrierTypes = map[string]bool{"telnyx": true, "twilio": true, "onevoiceplus": true}
+
+// validateNewCarrier returns why a carrier can't be created, or "" if it can.
+// Only Twilio uses the username (its Account SID); Telnyx and OneVoicePlus
+// authenticate with the password field alone.
+func validateNewCarrier(c *Carrier) string {
+	switch {
+	case c.Name == "":
+		return "name is required"
+	case !supportedCarrierTypes[c.Type]:
+		return fmt.Sprintf("unsupported carrier type %q: use telnyx, twilio or onevoiceplus", c.Type)
+	case c.Password == "":
+		return "password (the carrier's API key or auth token) is required"
+	case c.Type == "twilio" && c.Username == "":
+		return "username (the Twilio Account SID) is required"
+	}
+	return ""
+}
+
 // addCarrier adds a new carrier to the database and initializes its handler.
 func (gateway *Gateway) addCarrier(carrier *Carrier) error {
 	// Encrypt password only (username is stored as plaintext)
@@ -136,10 +156,11 @@ func (gateway *Gateway) addCarrier(carrier *Carrier) error {
 
 	// Add the handler to the in-memory map
 	gateway.mu.Lock()
-	defer gateway.mu.Unlock()
 	gateway.Carriers[carrier.Name] = handler
 	gateway.CarrierUUIDs[carrier.UUID] = *carrier
+	gateway.mu.Unlock()
 
+	gateway.rebuildCarrierRoutes()
 	return nil
 }
 
@@ -154,6 +175,25 @@ func (gateway *Gateway) FindCarrierByUUID(uuid string) (*Carrier, bool) {
 }
 
 // reloadCarriers reloads carriers from the database and reinitializes their handlers.
+// reloadCarriers reloads carriers from the database and rebuilds the
+// outbound carrier routes from them.
 func (gateway *Gateway) reloadCarriers() error {
-	return gateway.loadCarriers()
+	if err := gateway.loadCarriers(); err != nil {
+		return err
+	}
+	gateway.rebuildCarrierRoutes()
+	return nil
+}
+
+func (gateway *Gateway) rebuildCarrierRoutes() {
+	if gateway.Router == nil {
+		return
+	}
+	gateway.mu.RLock()
+	handlers := make(map[string]CarrierHandler, len(gateway.Carriers))
+	for name, h := range gateway.Carriers {
+		handlers[name] = h
+	}
+	gateway.mu.RUnlock()
+	gateway.Router.ReplaceCarrierRoutes(handlers)
 }

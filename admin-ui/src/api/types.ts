@@ -6,15 +6,25 @@ export interface Carrier {
   type: string
   uuid?: string
   profile_id?: string
+  /** Inbound and status-callback URL; relative unless SERVER_ADDRESS is set. */
+  inbound_url?: string
+  number_count?: number
+  status?: CarrierStatus
+  health?: CarrierHealth
 }
 
 export interface CarrierCreateRequest {
   name: string
   type: string
-  username: string
+  username?: string
   password: string
-  sms_limit?: number
-  mms_limit?: number
+  profile_id?: string
+}
+
+export interface CarrierUpdateRequest {
+  username?: string
+  password?: string
+  profile_id?: string
 }
 
 export interface NumberSettings {
@@ -227,4 +237,225 @@ export interface StatsResponse {
     first_connect_at: string
     last_activity_at: string
   }[]
+}
+
+// --- Admin portal (see docs/api_reference.md, "Admin Portal") ---
+
+export type OverviewWindow = '1h' | '6h' | '24h' | '7d' | '30d'
+export type MsgStatus = 'sent' | 'delivered' | 'failed' | 'rejected'
+
+export interface OverviewTotals {
+  total: number
+  outbound: number
+  inbound: number
+  sms: number
+  mms: number
+  sent: number
+  delivered: number
+  failed: number
+  rejected: number
+  failure_rate: number
+}
+
+export interface OverviewBucket {
+  t: string
+  outbound: number
+  inbound: number
+  failed: number
+}
+
+export interface OverviewResponse {
+  window: OverviewWindow
+  since: string
+  until: string
+  bucket_seconds: number
+  totals: OverviewTotals
+  previous: OverviewTotals
+  series: OverviewBucket[]
+  top_failing_clients: { client_id: number; username?: string; name?: string; failures: number }[]
+  top_failure_reasons: { reason: string; count: number }[]
+  carriers: { carrier: string; total: number; failed: number; delivered: number }[]
+  live: { smpp_sessions: number; mm4_clients: number; retrying: number; errors_last_hour: number }
+}
+
+export interface CarrierHealth {
+  name: string
+  successes: number
+  failures: number
+  last_success_at?: string
+  last_failure_at?: string
+  last_error?: string
+  last_inbound_at?: string
+  inbound_count: number
+  last_status_callback_at?: string
+}
+
+export type CarrierStatus = 'ok' | 'degraded' | 'idle' | 'down'
+
+export interface HealthResponse {
+  status: 'ok' | 'degraded' | 'down'
+  server_id: string
+  started_at: string
+  uptime_seconds: number
+  database: { status: 'ok' | 'down'; latency_ms?: number; error?: string; open_connections?: number; in_use?: number }
+  carriers: { name: string; type: string; status: CarrierStatus; health: CarrierHealth }[]
+  smtp: { enabled: boolean; configured: boolean; status: 'ok' | 'misconfigured' }
+  loki: { enabled: boolean }
+  smpp: { sessions: number }
+  mm4: { clients: number }
+  retrying: number
+}
+
+export interface SessionEvent {
+  id: number
+  client_id: number
+  username: string
+  protocol: 'smpp' | 'mm4'
+  event: 'connect' | 'disconnect'
+  ip?: string
+  server_id: string
+  created_at: string
+}
+
+export interface OpsEvent {
+  id: number
+  time: string
+  level: 'info' | 'warn' | 'error'
+  category: 'message' | 'session' | 'carrier' | 'admin'
+  message: string
+  log_id?: string
+  client_id?: number
+  client?: string
+  carrier?: string
+  number?: string
+  /** Other party of a message event. */
+  peer?: string
+  /** Receiving client of a client-to-client message. */
+  to_client_id?: number
+  /** A successful message: sent live only, never kept in history. */
+  traffic?: boolean
+}
+
+export interface LimitUse {
+  type: 'sms' | 'mms'
+  period: 'daily' | 'monthly'
+  used: number
+  limit: number
+  ratio: number
+}
+
+export interface ClientSummary {
+  client_id: number
+  messages: number
+  outbound: number
+  inbound: number
+  /** failed + rejected */
+  failed: number
+  last_message_at?: string
+  limit_use?: LimitUse
+}
+
+export interface PeriodUsage {
+  current_usage: number
+  limit: number
+  remaining: number | null
+}
+
+/** GET /clients/{id}/usage: client-wide usage plus per-number daily usage. */
+export interface ClientUsageResponse {
+  client: ClientUsage
+  numbers: { number: string; direction: string; limit_both: boolean; sms: PeriodUsage; mms: PeriodUsage }[]
+}
+
+export interface ClientUsage {
+  username: string
+  type: string
+  sms: { burst: PeriodUsage; daily: PeriodUsage; monthly: PeriodUsage }
+  mms: { burst: PeriodUsage; daily: PeriodUsage; monthly: PeriodUsage }
+}
+
+export interface AdminMessage {
+  id: number
+  client_id: number
+  client_username?: string
+  client_name?: string
+  to_number: string
+  from_number: string
+  received_timestamp: string
+  type: 'sms' | 'mms'
+  carrier?: string
+  log_id: string
+  direction: 'inbound' | 'outbound'
+  delivery_method: string
+  total_segments: number
+  status: MsgStatus
+  status_reason?: string
+  retry_count: number
+  internal?: boolean
+  server_id?: string
+  from_client_type?: string
+  to_client_type?: string
+  source_ip?: string
+  encoding?: string
+  original_bytes_length?: number
+  original_size_bytes?: number
+  transcoded_size_bytes?: number
+  media_count?: number
+  transcoding_performed?: boolean
+  failover_client_id?: number | null
+  carrier_msg_id?: string
+  updated_at?: string
+}
+
+export interface AuditEntry {
+  id: number
+  created_at: string
+  actor: string
+  ip: string
+  method: string
+  path: string
+  route: string
+  action: string
+  client_id?: number | null
+  target_label?: string
+  summary: string
+  details?: string
+  changes?: string
+  status: number
+}
+
+export interface MessageDetail {
+  log_id: string
+  records: AdminMessage[]
+  events: OpsEvent[]
+  log_link: string
+}
+
+export type CheckLevel = 'ok' | 'info' | 'warn' | 'critical'
+
+export interface NumberCheckItem {
+  key: string
+  direction: 'inbound' | 'outbound' | 'both'
+  level: CheckLevel
+  title: string
+  detail?: string
+}
+
+export interface NumberCheck {
+  number: string
+  assigned: boolean
+  summary: { inbound: CheckLevel; outbound: CheckLevel }
+  checks: NumberCheckItem[]
+  messages: AdminMessage[]
+  events: OpsEvent[]
+  client?: { id: number; name: string; username: string; type: string }
+  number_id?: number
+  stored_number?: string
+  carrier?: string
+  tag?: string
+  group?: string
+  failovers?: { client_id: number; name: string; priority: number; online: boolean }[]
+  limits?: { type: string; period: string; scope: string; used: number; limit: number; resets?: string }[]
+  opted_out?: { number: string; last_blocked_at: string }[]
+  failed_24h?: number
 }

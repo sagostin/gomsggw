@@ -1,13 +1,22 @@
 import { http } from './http'
 import type {
+  NumberCheck,
+  AdminMessage,
   ApiKeyCreateRequest,
+  ClientSummary,
+  ClientUsageResponse,
+  AuditEntry,
+  MessageDetail,
+  MsgStatus,
   ApiKeyCreateResponse,
   AutoReplyConfig,
   AutoReplyUpdate,
   Carrier,
   CarrierCreateRequest,
+  CarrierUpdateRequest,
   Client,
   ClientCreateRequest,
+  ClientNumber,
   ClientSettings,
   ClientSettingsUpdate,
   ClientUpdateRequest,
@@ -15,7 +24,12 @@ import type {
   EmailDeliveryUpdate,
   Failover,
   LegacyStatus,
+  HealthResponse,
   NumberUpdateRequest,
+  OpsEvent,
+  OverviewResponse,
+  OverviewWindow,
+  SessionEvent,
   StatsResponse,
   TenantApiKey,
 } from './types'
@@ -27,6 +41,30 @@ export const getStats = () => http.get<StatsResponse>('/stats')
 export const listCarriers = () => http.get<Carrier[]>('/carriers')
 export const createCarrier = (payload: CarrierCreateRequest) => http.post<Carrier>('/carriers', payload)
 export const reloadCarriers = () => http.post<{ status?: string }>('/carriers/reload')
+export const updateCarrier = (id: number, payload: CarrierUpdateRequest) => http.put<{ status: string }>(`/carriers/${id}`, payload)
+export const deleteCarrier = (id: number) => http.delete<{ status: string }>(`/carriers/${id}`)
+export const reassignCarrier = (id: number, to: string) =>
+  http.post<{ from: string; to: string; moved: number }>(`/carriers/${id}/reassign`, { to })
+
+export const testCarrier = (id: number) =>
+  http.post<{ ok: boolean; detail: string; latency_ms: number }>(`/carriers/${id}/test`, {})
+
+export interface WebhookPing {
+  url: string
+  source: 'number' | 'client'
+  reachable: boolean
+  status_code?: number
+  latency_ms?: number
+  timeout_secs?: number
+  redirect?: string
+  body?: string
+  error?: string
+}
+export const testWebhook = (clientId: number, number?: string) =>
+  http.post<WebhookPing>('/admin/test/webhook', { client_id: clientId, number })
+
+export const testSend = (from: string, to: string, text: string) =>
+  http.post<{ log_id: string; from: string; to: string; client_id: number }>('/admin/test/send', { from, to, text })
 
 // --- Clients ---
 export const listClients = () => http.get<Client[]>('/clients')
@@ -79,3 +117,88 @@ export const removeFailover = (clientId: number, failoverId: number) =>
 
 // --- Legacy (SMPP + MM4) status ---
 export const getLegacyStatus = (clientId: number) => http.get<LegacyStatus>(`/clients/${clientId}/legacy-status`)
+
+// --- Admin portal ---
+export const getOverview = (window: OverviewWindow) =>
+  http.get<OverviewResponse>(`/admin/overview?window=${window}`)
+export const getHealth = () => http.get<HealthResponse>('/admin/health')
+export const listSessionEvents = (params: { client_id?: number; protocol?: string; limit?: number } = {}) => {
+  const q = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) if (v !== undefined) q.set(k, String(v))
+  return http.get<{ sessions: SessionEvent[] }>(`/admin/sessions?${q}`)
+}
+export interface EventQuery {
+  level?: string
+  min_level?: string
+  category?: string
+  client_id?: number
+  carrier?: string
+  number?: string
+  q?: string
+  since_id?: number
+  limit?: number
+}
+export const listOpsEvents = (params: EventQuery = {}) => {
+  const q = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) if (v !== undefined) q.set(k, String(v))
+  return http.get<{ events: OpsEvent[] }>(`/admin/events?${q}`)
+}
+
+const qs = (params: Record<string, unknown>) => {
+  const q = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') q.set(k, String(v))
+  return q.toString()
+}
+
+export const getClient = (id: number) => http.get<Client>(`/clients/${id}`)
+export const getClientUsage = (id: number) => http.get<ClientUsageResponse>(`/clients/${id}/usage`)
+export const listClientSummaries = (window: OverviewWindow = '24h') =>
+  http.get<{ window: OverviewWindow; clients: ClientSummary[] }>(`/admin/clients?window=${window}`)
+export interface MessageQuery {
+  client_id?: number
+  number?: string
+  log_id?: string
+  carrier?: string
+  direction?: string
+  type?: string
+  status?: MsgStatus[] | string
+  reason?: string
+  since?: string
+  until?: string
+  limit?: number
+  before_id?: number
+}
+
+export interface AuditQuery {
+  client_id?: number
+  action?: string
+  actor?: string
+  q?: string
+  outcome?: 'ok' | 'failed'
+  since?: string
+  limit?: number
+  before_id?: number
+}
+export const listAudit = (params: AuditQuery = {}) =>
+  http.get<{ entries: AuditEntry[]; next_before_id: number | null }>(`/admin/audit?${qs({ ...params })}`)
+
+export const checkNumber = (number: string) =>
+  http.get<NumberCheck>(`/admin/numbers/${encodeURIComponent(number)}/check`)
+
+export const getMessageDetail = (logId: string) => http.get<MessageDetail>(`/admin/messages/${encodeURIComponent(logId)}`)
+
+export const listMessages = (params: MessageQuery = {}) =>
+  http.get<{ messages: AdminMessage[]; next_before_id: number | null }>(
+    `/admin/messages?${qs({ ...params, status: Array.isArray(params.status) ? params.status.join(',') : params.status })}${
+      // An empty reason is a real filter (rows with no reason), which qs() would drop.
+      params.reason === '' ? '&reason=' : ''
+    }`,
+  )
+
+export const moveNumber = (clientId: number, numberId: number, toClientId: number) =>
+  http.post<{
+    number: ClientNumber
+    from_client_id: number
+    to_client_id: number
+    scoped_api_keys: { id: number; name: string }[]
+  }>(`/clients/${clientId}/numbers/${numberId}/move`, { to_client_id: toClientId })

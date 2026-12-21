@@ -45,6 +45,23 @@ func NewTwilioHandler(gateway *Gateway, carrier *Carrier, decryptedUsername stri
 func (h *TwilioHandler) Inbound(c iris.Context) error {
 	lm := h.gateway.LogManager
 
+	// Status callbacks (set via StatusCallback on send) share this route with
+	// inbound messages; they carry MessageStatus, which inbound messages don't.
+	if st := c.FormValue("MessageStatus"); st != "" && !strings.EqualFold(st, "received") {
+		if final := twilioFinalStatus(st); final != "" {
+			reason := ""
+			if final == MsgStatusFailed {
+				reason = "carrier: " + st
+				if code := c.FormValue("ErrorCode"); code != "" {
+					reason += " (error " + code + ")"
+				}
+			}
+			h.gateway.ApplyCarrierStatus(h.carrier.Name, c.FormValue("MessageSid"), final, reason)
+		}
+		c.StatusCode(http.StatusOK)
+		return nil
+	}
+
 	// Initialize logging with a unique transaction ID
 	transId := primitive.NewObjectID().Hex()
 
@@ -253,6 +270,9 @@ func (h *TwilioHandler) SendSMS(sms *MsgQueueItem) (string, error) {
 	params.SetTo(sms.To)
 	params.SetFrom(sms.From)
 	params.SetBody(sms.message)
+	if cb := carrierStatusCallbackURL(h.carrier); cb != "" {
+		params.SetStatusCallback(cb)
+	}
 
 	msg, err := h.client.Api.CreateMessage(params)
 	if err != nil {
@@ -286,6 +306,9 @@ func (h *TwilioHandler) SendMMS(mms *MsgQueueItem) (string, error) {
 	params.SetTo(mms.To)
 	params.SetFrom(mms.From)
 	params.SetBody("") // MMS body (Twilio uses empty body with media)
+	if cb := carrierStatusCallbackURL(h.carrier); cb != "" {
+		params.SetStatusCallback(cb)
+	}
 
 	var mediaUrls []string
 

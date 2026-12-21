@@ -120,6 +120,13 @@ func (srv *SMPPServer) removeSession(session *smpp.Session) {
 		if sess == session {
 			delete(srv.conns, username)
 
+			evIP := ""
+			if session != nil && session.Parent != nil && session.Parent.RemoteAddr() != nil {
+				evIP = session.Parent.RemoteAddr().String()
+			}
+			// Async: recordSessionEvent takes gateway.mu, and srv.mu is held here.
+			go srv.gateway.recordSessionEvent("smpp", "disconnect", username, evIP)
+
 			if lm != nil {
 				ip := ""
 				if session != nil && session.Parent != nil && session.Parent.RemoteAddr() != nil {
@@ -549,6 +556,8 @@ func (h *SimpleHandler) handleBind(session *smpp.Session, bindReq *pdu.BindTrans
 	}
 	h.server.conns[username] = session
 	h.server.mu.Unlock()
+
+	h.server.gateway.recordSessionEvent("smpp", "connect", username, ip)
 }
 
 func (h *SimpleHandler) handleSubmitSM(session *smpp.Session, submitSM *pdu.SubmitSM) {

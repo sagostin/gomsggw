@@ -41,9 +41,13 @@ export function parseNumbersCsv(raw: string): ParsedNumbers {
 }
 
 /** Pretty-print an 11-digit NANP number as +1 (XXX) XXX-XXXX. */
+/** Formats every full North American number (1 + 10 digits) found in free text. */
+export const formatNumbersIn = (text: string) => text.replace(/\+?\b1\d{10}\b/g, (n) => formatNumber(n))
+
 export function formatNumber(num: string): string {
-  if (/^1\d{10}$/.test(num)) {
-    return `+1 (${num.slice(1, 4)}) ${num.slice(4, 7)}-${num.slice(7)}`
+  const n = num.startsWith('+') ? num.slice(1) : num
+  if (/^1\d{10}$/.test(n)) {
+    return `+1 (${n.slice(1, 4)}) ${n.slice(4, 7)}-${n.slice(7)}`
   }
   return num
 }

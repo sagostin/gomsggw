@@ -81,7 +81,6 @@ Ask the gateway operator to complete and verify the following:
 - [ ] A `web` client exists with the correct `api_format`, `auth_method`, and timezone.
 - [ ] At least one number is assigned to that client.
 - [ ] Each sender number has the intended carrier and is provisioned at that carrier. The local carrier name exactly matches its backend type: `twilio`, `telnyx`, or `onevoiceplus`; a custom name such as `telnyx_prod` will not resolve outbound routes even after restart.
-- [ ] The gateway was restarted after any new carrier was added.
 - [ ] The default webhook and/or number-specific webhook points to your HTTPS endpoint.
 - [ ] Auto-reply and email-delivery settings are understood: effective auto-reply or `email_only` can suppress normal webhook delivery.
 - [ ] The carrier's public `/inbound/{carrier-uuid}` callback is configured.

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"gorm.io/gorm"
 )
 
 func (gateway *Gateway) processMsgRecords() {
@@ -41,14 +43,14 @@ func (gateway *Gateway) processMsgRecords() {
 // MsgRecordDBItem represents the structure for storing messages in the database.
 type MsgRecordDBItem struct {
 	ID                uint      `gorm:"primaryKey" json:"id"`
-	ClientID          uint      `gorm:"index;not null" json:"client_id"`
-	To                string    `json:"to_number"`
-	From              string    `json:"from_number"`
-	ReceivedTimestamp time.Time `json:"received_timestamp"`
+	ClientID          uint      `gorm:"index;index:idx_msg_client_time,priority:1;not null" json:"client_id"`
+	To                string    `gorm:"index" json:"to_number"`
+	From              string    `gorm:"index" json:"from_number"`
+	ReceivedTimestamp time.Time `gorm:"index;index:idx_msg_client_time,priority:2;index:idx_msg_status_time,priority:2" json:"received_timestamp"`
 	Type              string    `json:"type"`              // "mms" or "sms"
 	Carrier           string    `json:"carrier,omitempty"` // Carrier name (optional)
 	Internal          bool      `json:"internal"`          // Whether the message is internal (client to client)
-	LogID             string    `json:"log_id"`
+	LogID             string    `gorm:"index" json:"log_id"`
 	ServerID          string    `json:"server_id"`
 
 	// Enhanced tracking fields
@@ -68,6 +70,27 @@ type MsgRecordDBItem struct {
 	TranscodedSizeBytes  int  `json:"transcoded_size_bytes,omitempty"` // Total media size after transcoding
 	MediaCount           int  `json:"media_count,omitempty"`           // Number of media attachments
 	TranscodingPerformed bool `json:"transcoding_performed,omitempty"` // Whether transcoding was applied
+
+	// Delivery outcome. Rows written before this column existed default to "sent".
+	Status           string    `gorm:"size:16;default:sent;not null;index:idx_msg_status_time,priority:1" json:"status"` // MsgStatus* constants
+	StatusReason     string    `json:"status_reason,omitempty"`                                                          // why it failed / was rejected
+	RetryCount       int       `json:"retry_count"`                                                                      // retries before the final outcome
+	FailoverClientID *uint     `json:"failover_client_id,omitempty"`                                                     // client that actually received it via failover
+	CarrierMsgID     string    `gorm:"index" json:"carrier_msg_id,omitempty"`                                            // carrier's ID, matched by delivery reports
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// usageCountable restricts a msg_records query to rows that count toward
+// usage and limits: failed and rejected messages were never delivered.
+func usageCountable(q *gorm.DB) *gorm.DB {
+	return q.Where("status NOT IN ?", []string{MsgStatusFailed, MsgStatusRejected})
+}
+
+// numberVariants returns the stored forms a number may have: records keep the
+// E.164 form with "+", while client numbers are stored without it.
+func numberVariants(number string) []string {
+	digits := strings.TrimPrefix(number, "+")
+	return []string{"+" + digits, digits}
 }
 
 // PartiallyRedactMessage redacts part of the message for privacy.
@@ -121,6 +144,15 @@ func (gateway *Gateway) InsertMsgRecord(record MsgRecord) error {
 		TranscodedSizeBytes:  transcodedSize,
 		MediaCount:           mediaCount,
 		TranscodingPerformed: record.TranscodingPerformed,
+
+		Status:           record.Status,
+		StatusReason:     record.StatusReason,
+		RetryCount:       retryCountOf(item),
+		FailoverClientID: record.FailoverClientID,
+		CarrierMsgID:     record.CarrierMsgID,
+	}
+	if dbItem.Status == "" {
+		dbItem.Status = MsgStatusSent
 	}
 
 	if err := gateway.DB.Create(dbItem).Error; err != nil {
@@ -140,6 +172,15 @@ func (gateway *Gateway) InsertMsgQueueItem(item MsgQueueItem, clientID uint, car
 	})
 }
 
+// retryCountOf returns how many retries a message went through. The 666
+// sentinel marks one-shot bounce messages, which are never retried.
+func retryCountOf(item MsgQueueItem) int {
+	if item.Delivery == nil || item.Delivery.RetryCount == 666 {
+		return 0
+	}
+	return item.Delivery.RetryCount
+}
+
 func swapToAndFrom(item MsgQueueItem) MsgQueueItem {
 	newMsg := item
 	newMsg.From = item.To
@@ -156,12 +197,10 @@ func (gateway *Gateway) GetUsageCount(clientID uint, number string, since time.T
 
 	// If scanning for a specific number, filter by 'From' address
 	if number != "" {
-		// Note: The number stored in DB might have formatting, so we might need fuzzy match or exact depending on router logic.
-		// For now, assuming exact match on normalized number.
-		query = query.Where("`from` = ?", number)
+		query = query.Where(`"from" IN ?`, numberVariants(number))
 	}
 
-	if err := query.Count(&count).Error; err != nil {
+	if err := usageCountable(query).Count(&count).Error; err != nil {
 		return 0, err
 	}
 	return count, nil
@@ -174,10 +213,10 @@ func (gateway *Gateway) GetUsageCountByType(clientID uint, number string, msgTyp
 		Where("client_id = ? AND received_timestamp >= ? AND type = ?", clientID, since, msgType)
 
 	if number != "" {
-		query = query.Where("`from` = ?", number)
+		query = query.Where(`"from" IN ?`, numberVariants(number))
 	}
 
-	if err := query.Count(&count).Error; err != nil {
+	if err := usageCountable(query).Count(&count).Error; err != nil {
 		return 0, err
 	}
 	return count, nil
@@ -192,12 +231,12 @@ func (gateway *Gateway) GetUsageCountWithDirection(clientID uint, number string,
 
 	if number != "" {
 		if direction == "outbound" {
-			query = query.Where("`from` = ?", number)
+			query = query.Where(`"from" IN ?`, numberVariants(number))
 		} else if direction == "inbound" {
-			query = query.Where("`to` = ?", number)
+			query = query.Where(`"to" IN ?`, numberVariants(number))
 		} else {
 			// Both: either from or to matches
-			query = query.Where("(`from` = ? OR `to` = ?)", number, number)
+			query = query.Where(`("from" IN ? OR "to" IN ?)`, numberVariants(number), numberVariants(number))
 		}
 	}
 
@@ -205,7 +244,7 @@ func (gateway *Gateway) GetUsageCountWithDirection(clientID uint, number string,
 		query = query.Where("direction = ?", direction)
 	}
 
-	if err := query.Count(&count).Error; err != nil {
+	if err := usageCountable(query).Count(&count).Error; err != nil {
 		return 0, err
 	}
 	return count, nil

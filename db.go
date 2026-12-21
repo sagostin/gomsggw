@@ -12,7 +12,7 @@ func (gateway *Gateway) createIndexes() error {
 }
 
 func (gateway *Gateway) migrateSchema() error {
-	if err := gateway.DB.AutoMigrate(&Client{}, &ClientNumber{}, &ClientSettings{}, &NumberSettings{}, &ClientFailover{}, &Carrier{}, &MediaFile{}, &MsgRecordDBItem{}, &TenantAPIKey{}, &APIKeyNumber{}, &BatchJob{}, &BatchMessageItem{}); err != nil {
+	if err := gateway.DB.AutoMigrate(&Client{}, &ClientNumber{}, &ClientSettings{}, &NumberSettings{}, &ClientFailover{}, &Carrier{}, &MediaFile{}, &MsgRecordDBItem{}, &TenantAPIKey{}, &APIKeyNumber{}, &BatchJob{}, &BatchMessageItem{}, &SessionEvent{}, &AdminAuditLog{}); err != nil {
 		return err
 	}
 	err := gateway.createIndexes()

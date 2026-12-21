@@ -13,6 +13,8 @@ Use Basic Auth with `admin:<API_KEY>` (env var `API_KEY`).
 curl -H "Authorization: Basic $(echo -n 'admin:YOUR_API_KEY' | base64)" ...
 ```
 
+The username part is not checked, but it is recorded: every admin `POST`, `PUT`, `PATCH` and `DELETE` is written to the audit log with the username as the person who made it (`dana:YOUR_API_KEY` records "dana"; `admin` and `apikey` record "admin"). See [GET /admin/audit](#get-adminaudit).
+
 > [!NOTE]
 > **Browser clients / CORS:** cross-origin browser calls (e.g. the `admin-ui` control panel) are allowed by default via `CORS_ALLOWED_ORIGINS=*`. Preflight `OPTIONS` requests are answered without auth. Restrict to specific origins or disable with `off` — see [configuration.md](configuration.md#cors_allowed_origins).
 
@@ -85,11 +87,39 @@ List all carriers (admin auth).
 **Response**:
 ```json
 [
-  {"id": 1, "name": "telnyx", "type": "telnyx", "username": "", "password": "", "uuid": ""}
+  {
+    "id": 1,
+    "name": "telnyx",
+    "type": "telnyx",
+    "uuid": "65f0c0ffee...",
+    "profile_id": "40016c5f-...",
+    "inbound_url": "https://sms.example.com/inbound/65f0c0ffee...",
+    "number_count": 42,
+    "status": "ok",
+    "health": {
+      "name": "telnyx",
+      "successes": 1200,
+      "failures": 3,
+      "last_success_at": "2026-12-18T10:02:11Z",
+      "last_failure_at": "2026-12-18T09:40:00Z",
+      "last_error": "...",
+      "last_inbound_at": "2026-12-18T10:02:30Z",
+      "inbound_count": 800,
+      "last_status_callback_at": "2026-12-18T10:02:12Z"
+    }
+  }
 ]
 ```
 
-Create/list responses emit `username`, `password`, and `uuid` as empty strings rather than exposing usable values. `profile_id` is always omitted from these redacted responses, including when stored nonempty. Use the exact carrier name `twilio`, `telnyx`, or `onevoiceplus` for outbound route compatibility, and restart the gateway after creation. The management handler currently continues after validation errors, so always provide every required field and inspect for an unintended row after an invalid submission.
+Credentials are never returned. `uuid` is the inbound webhook path. `inbound_url` is absolute when `SERVER_ADDRESS` is set. `number_count` is how many numbers use the carrier. `health` counts outbound sends and inbound webhooks since the gateway started.
+
+`status` is one of:
+- `ok`: the latest send succeeded.
+- `degraded`: the latest send failed.
+- `idle`: no sends since start.
+- `down`: the handler isn't loaded.
+
+Use the exact carrier name `twilio`, `telnyx`, or `onevoiceplus` for outbound route compatibility.
 
 ---
 
@@ -120,13 +150,52 @@ Add a carrier (admin auth).
 ```
 > For OneVoicePlus, `password` stores the `X-TELUS-SDF-Developer-Key`.
 
+`name`, `type` and `password` are required. `type` must be `telnyx`, `twilio` or `onevoiceplus`; anything else is rejected with `400` before it's saved. `username` is only used by Twilio (the Account SID), where it's required; Telnyx and OneVoicePlus authenticate with `password` alone.
+
 ---
 
 ### POST /carriers/reload
-Reload carrier lookup maps from the database (admin auth). This does not rebuild the outbound router's route list; restart after carrier creation or outbound handler/credential replacement.
+Reload carriers from the database and rebuild the outbound carrier routes (admin auth). Creating, updating or deleting a carrier through the API already does this, so no restart is needed.
 
 **Response**: `200 OK`
 
+---
+
+### PUT /carriers/{id}
+Update a carrier's credentials or profile ID (admin auth). All fields are optional. An empty `password` is ignored. Name and type can't be changed, because numbers reference carriers by name. The new credentials take effect immediately.
+
+```json
+{"username": "new-account", "password": "new-secret", "profile_id": "40016c5f-..."}
+```
+
+---
+
+### DELETE /carriers/{id}
+Delete a carrier (admin auth). Returns `409 Conflict` with `number_count` while any number still uses it.
+
+---
+
+### POST /carriers/{id}/reassign
+Move every number that uses this carrier to another carrier (admin auth), for example before deleting it. Numbers keep their clients and settings; the next send goes through the new carrier.
+
+```json
+{"to": "telnyx-backup"}
+```
+
+**Response**: `{"from": "telnyx", "to": "telnyx-backup", "moved": 17}`. `400` when `to` is missing or is the same carrier, `404` when either carrier doesn't exist.
+
+The numbers must also be set up at the new provider, with its inbound webhook pointing at the gateway, or replies won't arrive.
+
+
+---
+
+### POST /carriers/{id}/test
+Check a carrier's stored credentials without sending a message (admin auth).
+- **Telnyx:** reads the account balance, then the messaging profile when one is set.
+- **Twilio:** reads the account and reports one that isn't `active`.
+- **OneVoicePlus:** has no read-only endpoint, so it sends an empty request that can't be a valid message. `401`/`403` means the key was refused; another `4xx` means it was accepted.
+
+**Response**: `{"ok": true, "detail": "Telnyx accepted the API key.", "latency_ms": 212}`
 ---
 
 ## Client Management
@@ -271,7 +340,33 @@ Update number properties (admin auth). The number must belong to the path client
 }
 ```
 
-The phone number and owning client cannot be changed through this route. Carrier existence is not validated on update.
+The phone number and owning client cannot be changed through this route; use the move route below. Carrier existence is not validated on update.
+
+`ignore_stop_cmd_sending` drops the exact SMPP message `Reply STOP to end messages.` when a PBX submits it from this number, and also suppresses auto-replies to it.
+
+---
+
+### POST /clients/{id}/numbers/{number_id}/move
+Reassign a number to another client (admin auth). Routing switches immediately; the number keeps its carrier, tag, group, webhook and per-number settings. Message history stays with the old client.
+
+**Request**:
+```json
+{ "to_client_id": 5 }
+```
+
+**Response**:
+```json
+{
+  "number": { "id": 12, "client_id": 5, "number": "12505550002", "carrier": "telnyx" },
+  "from_client_id": 1,
+  "to_client_id": 5,
+  "scoped_api_keys": [{ "id": 3, "name": "production" }]
+}
+```
+
+`scoped_api_keys` lists the old client's API keys that were limited to this number. Their scope rows are left in place on purpose: removing a key's last scoped number would make it unrestricted. Such keys can no longer send from the number, because sends also check the number belongs to the key's client.
+
+Errors: `400` same client or bad body, `404` client, target client or number (on the path client) not found.
 
 ---
 
@@ -336,6 +431,214 @@ Update client settings (admin auth). Partial updates supported.
 }
 ```
 
+---
+
+## Admin Portal
+
+These endpoints back the admin UI's dashboard and troubleshooting tools. They all use admin auth (the master `API_KEY`).
+
+Message counts come from `msg_records`. A client-to-client message has two rows: the sender's `outbound` row and the recipient's `inbound` row. Each row has a delivery `status`:
+
+| Status | Meaning |
+|--------|---------|
+| `sent` | Handed off to the destination: an SMPP/MM4 session, a webhook, or the carrier API |
+| `delivered` | The carrier confirmed delivery (Telnyx `message.finalized`, Twilio status callback) |
+| `failed` | Retries were used up, or the carrier reported a failure. `status_reason` says why |
+| `rejected` | Refused before delivery, for example a usage limit was exceeded |
+
+`failed` and `rejected` rows don't count toward usage or limits.
+
+### GET /admin/overview
+Traffic totals, time series and top problems for a time window.
+
+| Parameter | Description |
+|-----------|-------------|
+| `window` | `1h`, `6h`, `24h` (default), `7d`, `30d` |
+
+**Response** (abridged):
+```json
+{
+  "window": "24h",
+  "bucket_seconds": 1800,
+  "totals":   {"total": 1200, "outbound": 700, "inbound": 500, "sms": 1100, "mms": 100,
+               "sent": 900, "delivered": 250, "failed": 40, "rejected": 10, "failure_rate": 0.0417},
+  "previous": {"total": 1100, "...": "same fields, for the window before"},
+  "series": [{"t": "2026-12-18T09:00:00Z", "outbound": 30, "inbound": 20, "failed": 2}],
+  "top_failing_clients": [{"client_id": 3, "username": "acme", "name": "Acme", "failures": 12}],
+  "top_failure_reasons": [{"reason": "SMPP send failed: ... (gave up after 3 retries)", "count": 9}],
+  "carriers": [{"carrier": "telnyx", "total": 600, "failed": 8, "delivered": 250}],
+  "live": {"smpp_sessions": 4, "mm4_clients": 3, "retrying": 1, "errors_last_hour": 5}
+}
+```
+
+`series` has every bucket in the window, including empty ones. `series.failed` counts both failed and rejected rows.
+
+### GET /admin/health
+Component health. The top-level `status` is:
+- `ok`
+- `degraded`: a carrier's latest send failed, or email delivery is enabled without SMTP settings.
+- `down`: the database is unreachable.
+
+The response includes:
+- `database`: status, ping latency, connections
+- `carriers`: status plus `health` as in `GET /carriers`
+- `smtp`, `loki`
+- SMPP session and MM4 client counts
+- `retrying`: messages currently waiting to be retried
+- `server_id`, `started_at`, `uptime_seconds`
+
+### GET /admin/messages
+Search message records across all clients, newest first.
+
+| Parameter | Description |
+|-----------|-------------|
+| `client_id` | Owning client |
+| `number` | Matches `from` or `to`, with or without `+` |
+| `from`, `to` | Match one side |
+| `carrier`, `direction`, `type`, `log_id` | Exact match |
+| `status` | Comma-separated statuses |
+| `reason` | Exact `status_reason`. Present but empty matches rows with no reason |
+| `since`, `until` | `YYYY-MM-DD` or RFC3339 |
+| `limit` | Default 50, max 200 |
+| `before_id` | Cursor: pass the previous response's `next_before_id` |
+
+**Response**: `{"messages": [...], "next_before_id": 1234}`. Each message is a full record plus `client_username` and `client_name`. `next_before_id` is `null` on the last page.
+
+### GET /admin/messages/{log_id}
+Everything known about one message: all its `records` in order, recent `events` for it from the live feed, and a `log_link`. `log_link` is built from `LOG_SEARCH_URL_TEMPLATE` and is empty when that isn't set. Returns `404` when there are neither records nor events.
+
+### GET /admin/audit
+Recorded admin changes, newest first. Every `POST`, `PUT`, `PATCH` and `DELETE` that passes admin auth is recorded, including ones that fail, after the handler runs. Reads aren't recorded.
+
+| Parameter | Description |
+|-----------|-------------|
+| `client_id` | Changes to one client, its numbers, keys and failovers |
+| `action` | `number` matches every `number.*` action; `number.move` matches one |
+| `actor` | Exact username |
+| `q` | Text in the summary, target or path |
+| `outcome` | `ok` (status below 400) or `failed` |
+| `since` | `YYYY-MM-DD` or RFC3339 |
+| `limit`, `before_id` | Paging, as for `/admin/messages` |
+
+Each entry has `created_at`, `actor`, `ip`, `method`, `path`, `route` (the template, e.g. `/clients/{id}/numbers/{number_id}`), `action`, `client_id`, `target_label`, `summary`, `status`, and:
+- `details`: the request body as JSON. Any field whose name contains a word like `password`, `secret`, `token`, `key`, `auth` or `sid` is replaced with `"[redacted]"`. Response bodies are never stored.
+- `changes`: for edits of a client, its settings, a number or a carrier, only the fields that actually changed, as `{"tag":{"from":"front-desk","to":"reception"}}`.
+
+Actions: `client.create|update|password|delete|settings|reload`, `number.add|update|delete|move|settings|auto_reply|email`, `apikey.create|delete`, `failover.create|update|delete`, `carrier.create|update|delete|reload`, and `other` for anything else.
+
+The log is kept until you delete rows from `admin_audit_logs` yourself.
+
+### GET /admin/numbers
+Find numbers across all clients.
+
+| Parameter | Description |
+|-----------|-------------|
+| `q` | At least 3 characters. Digits match anywhere in the number, so formatting like `+1 (555)` is ignored. Text matches tag or group |
+| `limit` | Default 50, max 200 |
+
+Each result includes:
+- the number, carrier, tag, group and webhook
+- `ignore_stop_cmd_sending`
+- whether auto-reply and email delivery are actually active, after master switches
+- the owning `client`
+- `client_online` for legacy clients, which reflects the SMPP session
+
+### GET /admin/events
+Recent operational events, newest first: message failures and retries, carrier delivery failures, SMPP/MM4 connects and disconnects. They're kept in memory: the last 1000 since the gateway started, on this instance only.
+
+| Parameter | Description |
+|-----------|-------------|
+| `level` | `info`, `warn`, `error` |
+| `min_level` | `warn` matches warnings and errors |
+| `category` | `message`, `session`, `carrier`, `admin` |
+| `client_id` | The client an event is about. For a client-to-client message it matches either client (`to_client_id` is the receiver). |
+| `log_id`, `carrier` | Exact match |
+| `number` | Digits; matches events whose `number` or `peer` (the other party) contains them |
+| `q` | Case-insensitive text in the message, client, numbers, carrier or log ID |
+| `since_id` | Only events newer than this ID |
+| `limit` | Default 100, max 1000 |
+
+### GET /admin/events/stream
+A Server-Sent Events stream of new events. It takes the same filters as `/admin/events`, except `since_id` and `limit`. Each event is sent as `event: ops` with JSON `data`, and there's a keepalive comment every 25s.
+
+The stream also carries successful messages ("SMS sent to the webhook", "delivered to the handset"), marked `"traffic": true`. These go only to open streams and are never stored, so normal traffic can't push failures out of the 1000-event history. Pass `traffic=0` to leave them out.
+
+IDs come from one sequence across stored and live-only events. After a reconnect, fetch `/admin/events?since_id=<last stored ID>` to fill the gap; live-only events from while you were disconnected aren't recoverable.
+
+The browser's `EventSource` can't send an `Authorization` header, so read the stream with `fetch()` and a body reader. The response sets `X-Accel-Buffering: no` so nginx doesn't buffer it.
+
+### GET /admin/sessions
+SMPP/MM4 connect and disconnect history, newest first. These events are persisted.
+
+| Parameter | Description |
+|-----------|-------------|
+| `client_id`, `username`, `protocol` | Filters. `protocol` is `smpp` or `mm4` |
+| `before_id` | Cursor |
+| `limit` | Default 100, max 500 |
+
+For MM4, which opens a short SMTP session per message, `connect` means the client went from no active sessions to one, and `disconnect` means its last session closed.
+
+### GET /admin/clients
+Traffic and limit pressure for every client in one call, for the clients list. Clients with no traffic are included with zero counts.
+
+| Parameter | Description |
+|-----------|-------------|
+| `window` | `1h`, `6h`, `24h` (default), `7d` or `30d` |
+
+```json
+{
+  "window": "24h",
+  "clients": [
+    {
+      "client_id": 3,
+      "messages": 1308,
+      "outbound": 654,
+      "inbound": 654,
+      "failed": 63,
+      "last_message_at": "2026-12-21T08:33:17Z",
+      "limit_use": { "type": "sms", "period": "daily", "used": 794, "limit": 700, "ratio": 1.13 }
+    }
+  ]
+}
+```
+
+- `failed` counts both failed and rejected messages.
+- `last_message_at` looks back at most 30 days, and is left out if there is nothing in that time.
+- `limit_use` is the client-wide daily or monthly limit with the least room left, counted the way limits are enforced. It is left out when the client has no such limits. Per-number limits are not included.
+
+### GET /clients/{id}
+One client, in the same shape as the entries in `GET /clients`.
+
+### GET /clients/{id}/usage
+A client's usage against its limits. The body is the same as `GET /messages/usage`.
+
+
+---
+
+### GET /admin/numbers/{number}/check
+Explain what happens to messages to and from one number (admin auth). Formatting in `{number}` is ignored; it must have 7 to 15 digits. It works for unassigned numbers too.
+
+Returns `summary` (`inbound` and `outbound`, each `ok`, `warn` or `critical`) and `checks`, worst first. Each check has `key`, `direction` (`inbound`, `outbound` or `both`), `level` (`ok`, `info`, `warn`, `critical`), `title` and `detail`. Check keys: `assigned`, `auto_reply`, `email`, `endpoint`, `mm4`, `carrier`, `limits` or `limit_<type>_<period>`, `stop`, `stop_text`.
+
+Also returns `client`, `carrier`, `failovers` (in order, with `online`), `limits` (`used`, `limit`, `scope`, `resets`), `opted_out` (recipients blocked after replying STOP, last 90 days), `failed_24h`, the last 10 `messages`, and recent in-memory `events` for the number.
+
+---
+
+### POST /admin/test/webhook
+Check that a web client's webhook is reachable (admin auth). Body: `{"client_id": 1, "number": "15550100"}`; `number` is optional. It uses the webhook the router would use: the number's own, else the client's default.
+
+It sends a `GET` with no message, using the client's webhook timeout, and doesn't follow redirects. Any HTTP answer, including `404` or `405`, means the server is reachable.
+
+**Response**: `url`, `source` (`number` or `client`), `reachable`, `status_code`, `latency_ms`, `timeout_secs`, `redirect` (the `Location` of a redirect), the first 512 bytes of `body`, or `error` (DNS, TLS, refused, timed out).
+
+---
+
+### POST /admin/test/send
+Send a real test SMS from one of the gateway's numbers (admin auth). Body: `{"from": "15550100", "to": "+16045550000", "text": "..."}`. A 10-digit `to` gets a leading `1`; `text` can be up to 640 characters.
+
+The message goes through the router exactly as if the number's client had sent it, so the same limits, carrier, records and retries apply. It's recorded in the audit log.
+
+**Response**: `202` with `{"log_id", "from", "to", "client_id"}`. Follow the outcome with `GET /admin/messages/{log_id}`.
 ---
 
 ## Web Client Messaging
@@ -479,6 +782,7 @@ Retrieve message history for the authenticated client (client or API key auth wi
 | `to` | Filter by destination number |
 | `type` | `sms` or `mms` |
 | `direction` | `inbound` or `outbound` |
+| `status` | Comma-separated: `sent`, `delivered`, `failed`, `rejected` |
 | `since` | Start date (`2026-03-01` or RFC3339) |
 | `until` | End date (`2026-03-31` or RFC3339) |
 | `page` | Page number (default: 1) |
@@ -497,7 +801,10 @@ Retrieve message history for the authenticated client (client or API key auth wi
       "direction": "outbound",
       "delivery_method": "carrier_api",
       "received_timestamp": "2026-03-07T06:00:00Z",
-      "log_id": "abc123-def456"
+      "log_id": "abc123-def456",
+      "status": "delivered",
+      "status_reason": "",
+      "retry_count": 0
     }
   ],
   "total_count": 150,
@@ -844,7 +1151,7 @@ Cancel a `pending` or `queued` message. Requires `batch` scope. Returns `409` if
 ### POST /inbound/{carrier}
 Receive inbound messages from carriers without admin authentication. `{carrier}` is the generated `Carrier.UUID`, not the carrier name, type, or numeric ID.
 
-Current carrier create/list responses emit an empty UUID string, so an operator must retrieve the stored value from the persisted carrier record or another out-of-band record. No Twilio signature, Telnyx signature, shared-secret, or source-IP verification is currently implemented. See [Admin Onboarding](admin_onboarding.md#configure-the-carrier-inbound-callback).
+`GET /carriers` returns each carrier's `uuid` and `inbound_url`. Telnyx delivery reports (`message.finalized`) and Twilio status callbacks arrive on the same route and update message `status`. No Twilio signature, Telnyx signature, shared-secret, or source-IP verification is currently implemented. See [Admin Onboarding](admin_onboarding.md#configure-the-carrier-inbound-callback).
 
 Each supported carrier has its own payload format. The gateway normalizes and routes it.
 

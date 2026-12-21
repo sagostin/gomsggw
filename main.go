@@ -85,9 +85,7 @@ func main() {
 		panic(err)
 	}
 
-	for _, c := range gateway.Carriers {
-		gateway.Router.AddRoute("carrier", c.Name(), c)
-	}
+	gateway.rebuildCarrierRoutes()
 
 	go func() {
 		smppServer, err := initSmppServer()
@@ -185,6 +183,7 @@ func main() {
 	SetupStatsRoutes(app, gateway)
 	SetupAPIKeyRoutes(app, gateway)
 	SetupBatchRoutes(app, gateway)
+	SetupAdminRoutes(app, gateway)
 	app.Get("/health", func(ctx iris.Context) {
 		ctx.StatusCode(200)
 		return

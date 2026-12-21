@@ -221,11 +221,10 @@ Follow [Admin Onboarding](admin_onboarding.md) for the complete portal/API workf
 
 1. Start services and verify `/health`.
 2. Add a supported carrier with name equal to its backend type (`twilio`, `telnyx`, or `onevoiceplus`).
-3. Restart `gomsggw` so outbound carrier routes are registered.
-4. Create the client, configure settings separately, and add numbers.
-5. Configure the carrier callback with the generated carrier UUID and verify with controlled traffic.
+3. Create the client, configure settings separately, and add numbers.
+4. Configure the carrier callback with the generated carrier UUID and verify with controlled traffic.
 
-Do not use the older CLI examples with a blank Telnyx password. Supply every field for a usable carrier and put the actual API key in Telnyx's `password`. The current handler writes a validation error for blank fields but does not stop processing, so an accidental submission can still create a row that requires controlled repair. Reload does not replace the carrier restart required for outbound routing.
+Do not use the older CLI examples with a blank Telnyx password. Supply every field for a usable carrier and put the actual API key in Telnyx's `password`. Blank required fields are rejected with `400`.
 
 ---
 
@@ -296,6 +295,67 @@ docker-compose logs gomsggw | grep webhook
 ```bash
 # Check PostgreSQL connection
 docker-compose exec postgres psql -U smsgw -c "SELECT 1"
+```
+
+## Upgrading an existing install to the admin portal release
+
+New installs can skip this. For a gateway that already has message history, do these before deploying. Take a backup first (`scripts/backup.sh`).
+
+### 1. Check per-number limits: they start being enforced
+
+Before this release, per-number limits never applied. The usage query for them used MySQL syntax that fails on Postgres, and the limit check skipped any limit whose query failed. Client-wide limits were unaffected. Now per-number limits work, so a number with an old or low limit starts rejecting outbound messages as soon as you deploy. List the numbers that have one:
+
+```sql
+SELECT c.username, n.number, s.sms_burst_limit, s.sms_daily_limit, s.sms_monthly_limit,
+       s.mms_burst_limit, s.mms_daily_limit, s.mms_monthly_limit
+FROM number_settings s
+JOIN client_numbers n ON n.id = s.number_id
+JOIN clients c ON c.id = n.client_id
+WHERE GREATEST(s.sms_burst_limit, s.sms_daily_limit, s.sms_monthly_limit,
+               s.mms_burst_limit, s.mms_daily_limit, s.mms_monthly_limit) > 0;
+```
+
+Set a limit to `0` to fall back to the client's limit.
+
+### 2. Pre-create the message indexes on a large table
+
+On startup the gateway adds a `status` column and seven indexes to `msg_record_db_items`. Startup creates them in a way that blocks new message rows from being written until it finishes. On a table with millions of rows that can stall messages and delay startup, possibly long enough for a health check to restart the container. Create them beforehand without blocking. Startup skips any index that already exists with the same name. Run each statement on its own, not inside a transaction (Postgres won't run `CONCURRENTLY` in one):
+
+```sql
+ALTER TABLE msg_record_db_items ADD COLUMN IF NOT EXISTS status varchar(16) NOT NULL DEFAULT 'sent';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_msg_record_db_items_to ON msg_record_db_items ("to");
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_msg_record_db_items_from ON msg_record_db_items ("from");
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_msg_record_db_items_received_timestamp ON msg_record_db_items (received_timestamp);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_msg_record_db_items_log_id ON msg_record_db_items (log_id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_msg_record_db_items_carrier_msg_id ON msg_record_db_items (carrier_msg_id);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_msg_client_time ON msg_record_db_items (client_id, received_timestamp);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_msg_status_time ON msg_record_db_items (status, received_timestamp);
+```
+
+Adding the `status` column with a default is a quick change on Postgres 11 and later. Existing rows read as `sent`.
+
+### 3. Behaviour changes to tell people about
+
+- **`GET /messages/history` (client API):** now includes failed and rejected messages, with `status` and `status_reason` fields. An integration that treats every row as delivered will miscount.
+- **Grafana and raw SQL:** queries on `msg_record_db_items` that count rows now include failures. Add `status NOT IN ('failed','rejected')` to count only messages that went out.
+- **Limit counting:** failed and rejected messages no longer count toward limits. That includes messages a carrier later reports as undelivered.
+- **Twilio:** when `SERVER_ADDRESS` is set, sends ask Twilio for delivery reports at the carrier's `/inbound/{uuid}` URL. This replaces any status callback set on the Twilio messaging service.
+- **`GET /carriers`:**
+  - no longer returns `username` or `password`
+  - adds `uuid`, `profile_id`, `inbound_url`, `number_count`, `status` and `health`
+  - returns `[]` instead of `null` when empty
+- **`POST /carriers`:**
+  - rejects types other than `telnyx`, `twilio` and `onevoiceplus` before saving anything
+  - requires `username` only for Twilio
+- **Admin changes are recorded:** every admin `POST`/`PUT`/`PATCH`/`DELETE` is written to `admin_audit_logs`. Secrets in request bodies are redacted.
+
+### 4. Growing tables
+
+`admin_audit_logs` and `session_events` have no automatic cleanup. `session_events` grows fastest: MM4 opens a session per picture message, so it can record a connect and a disconnect for nearly every MMS. Trim them on a schedule if needed, for example:
+
+```sql
+DELETE FROM session_events WHERE created_at < now() - interval '90 days';
+DELETE FROM admin_audit_logs WHERE created_at < now() - interval '1 year';
 ```
 
 ## Backup & Recovery

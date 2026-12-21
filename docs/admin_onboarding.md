@@ -166,7 +166,7 @@ The portal fields **SMS size limit (bytes)** and **MMS size limit (bytes)** are 
 5. Click **Create carrier**.
 6. Confirm the `twilio` row appears in the carrier table.
 
-The management API checks for non-empty name, type, username, and password, but currently does not stop processing after a validation error. For a supported carrier type, blank credentials can therefore still create a database row and register the carrier even while an error is reported. Always provide all four fields. After an accidental blank-field submission, inspect for and repair any unintended row through the controlled out-of-band carrier-repair procedure. Create/list responses do not expose usable credentials or the callback UUID: they emit `username`, `password`, and `uuid` as empty strings, while `profile_id` is always omitted from current create/list responses, including when supplied during creation.
+The management API requires non-empty name, type, username, and password, and rejects a blank field with `400` without creating anything. Responses never expose credentials. The create response emits `username`, `password`, and `uuid` as empty strings. `GET /carriers` returns `uuid`, `profile_id` and `inbound_url`.
 
 ### Option B: add Telnyx or OneVoicePlus through the admin API
 
@@ -201,19 +201,11 @@ curl -X POST "${MSGGW_BASE_URL}/carriers" \
   }'
 ```
 
-The non-empty `username` values above satisfy a current management-API requirement; the Telnyx and OneVoicePlus outbound handlers use the password for authentication. Replace every placeholder before submitting. Expected success is `201 Created` with non-empty `id`, `name`, and `type`, plus `username`, `password`, and `uuid` emitted as empty strings. `profile_id` is always omitted from current create/list responses, including when supplied during creation.
+The non-empty `username` values above satisfy a current management-API requirement; the Telnyx and OneVoicePlus outbound handlers use the password for authentication. Replace every placeholder before submitting. Expected success is `201 Created` with non-empty `id`, `name`, and `type`, plus `username`, `password`, and `uuid` emitted as empty strings. Use `GET /carriers` to read the UUID and `profile_id`.
 
-### Restart for outbound carrier routing
+### Outbound carrier routing
 
-After adding a carrier, restart the gateway before expecting outbound SMS, MMS, or auto-reply routing to use it:
-
-```bash
-docker compose restart gomsggw
-```
-
-Use the equivalent service-manager command for a non-Docker deployment.
-
-Startup populates the outbound router's carrier route list. **Reload carriers** rebuilds carrier lookup maps but does not rebuild that route list, so reload alone is not sufficient for a newly added carrier. Restarting interrupts live protocol sessions and in-memory work; schedule it accordingly.
+Creating, updating or deleting a carrier through the API rebuilds the outbound carrier routes immediately, so no restart is needed. After an out-of-band database change to `carriers`, use **Reload carriers** (`POST /carriers/reload`), which also rebuilds the routes.
 
 ### Configure the carrier inbound callback
 
@@ -223,15 +215,9 @@ The public callback path is:
 POST ${MSGGW_BASE_URL}/inbound/{carrier-uuid}
 ```
 
-`{carrier-uuid}` is a generated database identifier, not the carrier name or type. Current create/list responses emit it as an empty string, and the portal's **UUID** column therefore displays `—`.
+`{carrier-uuid}` is a generated database identifier, not the carrier name or type. `GET /carriers` returns it as `uuid`, along with `inbound_url`, which is the full callback URL when `SERVER_ADDRESS` is set. The create response still emits `uuid` as an empty string, so list the carriers after creating one.
 
-Until that API limitation is fixed, an operator with read-only database access can retrieve the value:
-
-```sql
-SELECT uuid FROM carriers WHERE name = 'telnyx';
-```
-
-Change the carrier name as needed. Then configure the carrier's inbound message callback as an HTTPS URL such as:
+Configure the carrier's inbound message callback as an HTTPS URL such as:
 
 ```text
 https://gateway.example.com/inbound/REPLACE_WITH_CARRIER_UUID
@@ -239,9 +225,12 @@ https://gateway.example.com/inbound/REPLACE_WITH_CARRIER_UUID
 
 Do not invent a UUID or copy the carrier's `id`. The callback route is public and currently performs no Twilio signature, Telnyx signature, shared-secret, or source-IP verification. Use appropriate external network/proxy controls where your carrier and deployment support them.
 
-### Carrier lifecycle limitations
+### Carrier lifecycle
 
-There is no carrier edit, credential rotation, deletion, deactivation, or connection-test operation in the current portal or management API. Do not treat **Reload carriers** as an outbound credential-rotation procedure. Plan any out-of-band carrier repair as a separate database/change-control runbook with a gateway restart and verified backup.
+- To rotate credentials or change `profile_id`, use `PUT /carriers/{id}`. The change takes effect immediately.
+- To delete a carrier, use `DELETE /carriers/{id}`. It's refused while any number still uses the carrier.
+- Name and type can't be changed.
+- There is no deactivation or connection-test operation yet, and the portal UI for edit and delete hasn't been built.
 
 ---
 
@@ -353,7 +342,7 @@ See [Usage Limits](usage_limits.md) for the detailed model and [Direct Integrati
 
 ## 7. Assign numbers to the client
 
-Complete carrier setup and the required gateway restart first.
+Complete carrier setup first.
 
 1. Open **Clients → `<username>` → Numbers**.
 2. Click **Add numbers**.
@@ -572,7 +561,6 @@ The portal verifies configuration and live legacy sessions, but it has no test-S
 - [ ] `GET /health` returns `200` without authentication.
 - [ ] Portal **Connect** succeeds with the intended admin key.
 - [ ] **Carriers** contains only supported carriers with exact route-compatible names.
-- [ ] The gateway was restarted after carrier creation.
 - [ ] The carrier has the correct `/inbound/{carrier-uuid}` callback configured externally.
 - [ ] **Clients** shows the correct username, type, display name, and number count.
 - [ ] **Settings** shows the intended API format, auth method, webhook, timeout, and limits after a fresh load.
@@ -624,8 +612,8 @@ The dashboard does not poll automatically. **Connected clients** means both prot
 |--------|-----------------|
 | Ordinary client, number, settings, API-key, or failover portal change | No general restart; verify the saved state |
 | Out-of-band client/number database change | **Dashboard → Reload clients + carriers**, or `POST /clients/reload` and `POST /carriers/reload` as appropriate |
-| New carrier for outbound routing | Restart the gateway |
-| Carrier handler/credential replacement | Restart after the controlled out-of-band change; reload alone does not rebuild outbound routes |
+| New carrier, or credential change via `PUT /carriers/{id}` | None; routes are rebuilt immediately |
+| Out-of-band carrier database change | **Reload carriers**, which also rebuilds outbound routes |
 | Auto-reply master/default or SMTP environment change | Restart/recreate the gateway to reread environment values |
 | Media cleanup | Automatic at startup and every 15 minutes; stored media expires after seven days |
 
@@ -668,11 +656,10 @@ Client deletion is non-transactional and does not explicitly clean up every rela
 | Client create returns `Username and Password are required` | Blank username, or blank password submitted directly to the API | Supply both; the portal generates a password only when its own blank-password workflow is used |
 | Legacy client create requires an address | Missing required legacy address | Enter the PBX IP/hostname; this is required even though it is not an SMPP ACL |
 | SMPP bind works from an unexpected IP | No SMPP source-IP ACL is implemented | Enforce source restrictions at the firewall/security group |
-| Carrier create reports an error or blank-field validation problem | The current handler continues after validation and can still persist supported carriers | Always provide all fields; inspect for and repair an unintended row through the controlled carrier-repair procedure |
+| Carrier create reports a blank-field validation error | A required field was empty | Provide all of name, type, username, and password; nothing was created |
 | `unknown carrier type` | Unsupported type such as `bandwidth` or `plivo` | Use only `twilio`, `telnyx`, or `onevoiceplus`; inspect for a partially inserted row before retrying |
-| Carrier UUID column shows `—` | Create/list responses emit `uuid:""` | Retrieve the stored UUID through read-only database access; do not use the numeric carrier ID |
 | Number add reports an unknown carrier | Carrier missing or local name mismatch | Create/reload the carrier and use its exact configured name |
-| New carrier cannot send outbound | Outbound route list was built before creation, or a custom name does not match the handler name | Use name = type and restart the gateway |
+| New carrier cannot send outbound | A custom name doesn't match the handler name | Use name = type. Check `GET /admin/health` for the carrier's status and last error |
 | Bulk number add partially succeeds | Entries are submitted sequentially | Review each `added`/`skipped`/`failed` row and retry only failed entries after correction |
 | International number was shortened | Portal keeps only the last 11 digits for longer input | Use direct API creation and verify stored digits |
 | Number edit accepts an invalid carrier | Update route does not validate carrier existence | Correct the assignment and test routing |
@@ -684,7 +671,7 @@ Client deletion is non-transactional and does not explicitly clean up every rela
 | API key cannot use an assigned sender | Number is outside its allowlist | Create a key with the correct number restrictions, or no restrictions for all client numbers |
 | Legacy client gets `Legacy clients must use SMPP protocol, not REST API` | REST access attempted by a legacy client | Use SMPP/MM4 or provision a separate web client |
 | `429 rate_limit_exceeded` | Per-key request limit or client/number message quota reached | Check the response's limit fields and `/messages/usage`; distinguish HTTP request limiting from message quotas |
-| Auto-reply pill is `on` but no reply is sent | Master off, no effective message, STOP suppression, or carrier route failure | Open the modal and check effective status; verify environment and carrier restart |
+| Auto-reply pill is `on` but no reply is sent | Master off, no effective message, STOP suppression, or carrier route failure | Open the modal and check effective status; verify environment, and check the carrier's status in `GET /admin/health` |
 | Email pill is `on` but no email arrives | Master off, SMTP incomplete, invalid recipients, or external SMTP failure | Check effective status and logs; email has no retry or test button |
 | Failover remains offline | Fallback has no active SMPP session | Connect the fallback PBX; Failover Online does not measure MM4 or webhooks |
 | Dashboard data looks stale | No automatic polling | Click **Refresh**; use **Reload clients + carriers** only for configuration reloads, not as a live-session refresh substitute |

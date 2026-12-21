@@ -270,6 +270,46 @@ Message tracking with enhanced metadata.
 | `media_count` | int | Number of media attachments |
 | `transcoding_performed` | bool | Whether transcoding was applied |
 
+### Delivery Outcome Fields
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `status` | string | `sent`, `delivered`, `failed`, `rejected`. Rows from before this column existed are `sent` |
+| `status_reason` | string | Why it failed or was rejected (for example `SMPP send failed: ... (gave up after 3 retries)`, `carrier: delivery_failed: 40008 Undeliverable`) |
+| `retry_count` | int | Retries before the final outcome |
+| `failover_client_id` | uint | The client that actually received it, when SMPP failover was used |
+| `carrier_msg_id` | string | The carrier's message ID, used to match delivery reports |
+| `updated_at` | time | Last status change |
+
+`failed` and `rejected` rows are excluded from usage and limit counts.
+
+Indexes:
+- `(client_id, received_timestamp)`
+- `received_timestamp`
+- `from`, `to`
+- `log_id`
+- `carrier_msg_id`
+- `(status, received_timestamp)`
+
+On a large existing table, the first start after upgrading builds these indexes. That can take a while and blocks writes to `msg_record_db_items` until it finishes.
+
+---
+
+## SessionEvent
+
+Persisted SMPP/MM4 connect and disconnect history (`session_events`), returned by `GET /admin/sessions`.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `id` | uint | Primary key |
+| `client_id` | uint | Client, if the username is known |
+| `username` | string | Client username |
+| `protocol` | string | `smpp` or `mm4` |
+| `event` | string | `connect` or `disconnect` |
+| `ip` | string | Remote address (SMPP only) |
+| `server_id` | string | Gateway instance that saw it |
+| `created_at` | time | When it happened |
+
 ---
 
 ## TenantAPIKey

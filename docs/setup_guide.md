@@ -81,14 +81,13 @@ python main.py
 Use [Admin Onboarding](admin_onboarding.md) as the canonical procedure. In summary:
 
 1. Create a supported carrier with its exact route-compatible name (`twilio`, `telnyx`, or `onevoiceplus`).
-2. Restart the gateway so outbound carrier routes are registered; a reload alone is insufficient.
-3. Create a `web` or `legacy` client and save its credential securely.
-4. Configure client settings separately from client creation.
-5. Add and verify locally assigned numbers.
-6. For a web client, issue a least-privilege tenant API key and save the raw key immediately.
-7. Verify the configuration and run controlled customer/carrier tests.
+2. Create a `web` or `legacy` client and save its credential securely.
+3. Configure client settings separately from client creation.
+4. Add and verify locally assigned numbers.
+5. For a web client, issue a least-privilege tenant API key and save the raw key immediately.
+6. Verify the configuration and run controlled customer/carrier tests.
 
-The portal and ordinary client/number APIs update runtime state immediately. Reload is primarily for out-of-band database changes, not a substitute for the carrier restart above.
+The portal and ordinary client/number APIs update runtime state immediately. Reload is for out-of-band database changes.
 
 ---
 

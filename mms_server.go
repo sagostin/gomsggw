@@ -104,6 +104,8 @@ func (s *MM4Server) getOrCreateClientState(hashedIP string, username string) *MM
 			LastActivityAt: time.Now(),
 		}
 		s.clientStates[hashedIP] = state
+		// Async: recordSessionEvent takes gateway.mu, and s.mu is held here.
+		go s.gateway.recordSessionEvent("mm4", "connect", username, "")
 	}
 	return state
 }
@@ -116,6 +118,7 @@ func (s *MM4Server) cleanupClientState(hashedIP string) {
 	if state, exists := s.clientStates[hashedIP]; exists {
 		if state.SessionCount() == 0 {
 			delete(s.clientStates, hashedIP)
+			go s.gateway.recordSessionEvent("mm4", "disconnect", state.Username, "")
 		}
 	}
 }

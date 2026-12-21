@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -220,8 +221,8 @@ func (gateway *Gateway) basicAuthMiddleware(ctx iris.Context) {
 		return
 	}
 
-	// Authentication successful, proceed to the handler
-	ctx.Next()
+	// Authentication successful: run the handler, recording changes in the audit log.
+	gateway.auditAndNext(ctx)
 }
 
 // SetupCarrierRoutes sets up the HTTP routes for carrier management
@@ -234,17 +235,23 @@ func SetupCarrierRoutes(app *iris.Application, gateway *Gateway) {
 			if err := ctx.ReadJSON(&carrier); err != nil {
 				ctx.StatusCode(iris.StatusBadRequest)
 				ctx.JSON(iris.Map{"error": "Invalid carrier data"})
+				return
 			}
 
-			// Validate required fields
-			if carrier.Name == "" || carrier.Type == "" || carrier.Username == "" || carrier.Password == "" {
+			// Validate before saving: an unknown type stored in the database
+			// makes loadCarriers fail for every carrier on the next reload.
+			carrier.Name = strings.TrimSpace(carrier.Name)
+			carrier.Type = strings.ToLower(strings.TrimSpace(carrier.Type))
+			if msg := validateNewCarrier(&carrier); msg != "" {
 				ctx.StatusCode(iris.StatusBadRequest)
-				ctx.JSON(iris.Map{"error": "All fields (name, type, username, password) are required"})
+				ctx.JSON(iris.Map{"error": msg})
+				return
 			}
 
 			if err := gateway.addCarrier(&carrier); err != nil {
 				ctx.StatusCode(iris.StatusInternalServerError)
 				ctx.JSON(iris.Map{"error": err.Error()})
+				return
 			}
 
 			// Return the carrier without exposing encrypted fields
@@ -263,9 +270,99 @@ func SetupCarrierRoutes(app *iris.Application, gateway *Gateway) {
 			if err := gateway.reloadCarriers(); err != nil {
 				ctx.StatusCode(iris.StatusInternalServerError)
 				ctx.JSON(iris.Map{"error": err.Error()})
+				return
 			}
 
 			ctx.JSON(iris.Map{"status": "Carriers reloaded"})
+		})
+
+		// Update a carrier's credentials or profile ID. Name and type are fixed
+		// because numbers reference carriers by name.
+		carriers.Put("/{id}", func(ctx iris.Context) {
+			var req struct {
+				Username  *string `json:"username"`
+				Password  *string `json:"password"`
+				ProfileID *string `json:"profile_id"`
+			}
+			if err := ctx.ReadJSON(&req); err != nil {
+				ctx.StatusCode(iris.StatusBadRequest)
+				ctx.JSON(iris.Map{"error": "Invalid request body"})
+				return
+			}
+			var carrier Carrier
+			if err := gateway.DB.First(&carrier, ctx.Params().Get("id")).Error; err != nil {
+				ctx.StatusCode(iris.StatusNotFound)
+				ctx.JSON(iris.Map{"error": "Carrier not found"})
+				return
+			}
+			updates := map[string]interface{}{}
+			if req.Username != nil {
+				if *req.Username == "" {
+					ctx.StatusCode(iris.StatusBadRequest)
+					ctx.JSON(iris.Map{"error": "username cannot be empty"})
+					return
+				}
+				updates["username"] = *req.Username
+			}
+			if req.Password != nil && *req.Password != "" {
+				enc, err := EncryptAES256(*req.Password, gateway.EncryptionKey)
+				if err != nil {
+					ctx.StatusCode(iris.StatusInternalServerError)
+					ctx.JSON(iris.Map{"error": "failed to encrypt password"})
+					return
+				}
+				updates["password"] = enc
+			}
+			if req.ProfileID != nil {
+				updates["profile_id"] = *req.ProfileID
+			}
+			if len(updates) == 0 {
+				ctx.StatusCode(iris.StatusBadRequest)
+				ctx.JSON(iris.Map{"error": "Nothing to update (username, password, profile_id)"})
+				return
+			}
+			if err := gateway.DB.Model(&carrier).Updates(updates).Error; err != nil {
+				ctx.StatusCode(iris.StatusInternalServerError)
+				ctx.JSON(iris.Map{"error": err.Error()})
+				return
+			}
+			if err := gateway.reloadCarriers(); err != nil {
+				ctx.StatusCode(iris.StatusInternalServerError)
+				ctx.JSON(iris.Map{"error": "saved, but reload failed: " + err.Error()})
+				return
+			}
+			ctx.JSON(iris.Map{"status": "Carrier updated", "id": carrier.ID, "name": carrier.Name})
+		})
+
+		// Delete a carrier. Refused while numbers still route through it.
+		carriers.Delete("/{id}", func(ctx iris.Context) {
+			var carrier Carrier
+			if err := gateway.DB.First(&carrier, ctx.Params().Get("id")).Error; err != nil {
+				ctx.StatusCode(iris.StatusNotFound)
+				ctx.JSON(iris.Map{"error": "Carrier not found"})
+				return
+			}
+			var inUse int64
+			gateway.DB.Model(&ClientNumber{}).Where("carrier = ?", carrier.Name).Count(&inUse)
+			if inUse > 0 {
+				ctx.StatusCode(iris.StatusConflict)
+				ctx.JSON(iris.Map{
+					"error":        fmt.Sprintf("%d number(s) still use carrier %q; move them first", inUse, carrier.Name),
+					"number_count": inUse,
+				})
+				return
+			}
+			if err := gateway.DB.Delete(&carrier).Error; err != nil {
+				ctx.StatusCode(iris.StatusInternalServerError)
+				ctx.JSON(iris.Map{"error": err.Error()})
+				return
+			}
+			if err := gateway.reloadCarriers(); err != nil {
+				ctx.StatusCode(iris.StatusInternalServerError)
+				ctx.JSON(iris.Map{"error": "deleted, but reload failed: " + err.Error()})
+				return
+			}
+			ctx.JSON(iris.Map{"status": "Carrier deleted"})
 		})
 
 		// Get all carriers
@@ -273,16 +370,38 @@ func SetupCarrierRoutes(app *iris.Application, gateway *Gateway) {
 			gateway.mu.RLock()
 			defer gateway.mu.RUnlock()
 
-			var carrierList []Carrier
-			for _, carrier := range gateway.CarrierUUIDs {
-				// Return carriers without exposing sensitive information
-				c := Carrier{
-					ID:   carrier.ID,
-					Name: carrier.Name,
-					Type: carrier.Type,
-				}
-				carrierList = append(carrierList, c)
+			numberCounts := map[string]int{}
+			for _, n := range gateway.Numbers {
+				numberCounts[n.Carrier]++
 			}
+			healthByName := map[string]CarrierHealth{}
+			for _, h := range gateway.Ops.CarrierSnapshot() {
+				healthByName[h.Name] = h
+			}
+
+			// Credentials are never returned. The UUID is the inbound webhook path.
+			carrierList := make([]iris.Map, 0, len(gateway.CarrierUUIDs))
+			for _, carrier := range gateway.CarrierUUIDs {
+				inboundURL := "/inbound/" + carrier.UUID
+				if base := strings.TrimRight(os.Getenv("SERVER_ADDRESS"), "/"); base != "" {
+					inboundURL = base + inboundURL
+				}
+				_, loaded := gateway.Carriers[carrier.Name]
+				carrierList = append(carrierList, iris.Map{
+					"id":           carrier.ID,
+					"name":         carrier.Name,
+					"type":         carrier.Type,
+					"uuid":         carrier.UUID,
+					"profile_id":   carrier.ProfileID,
+					"inbound_url":  inboundURL,
+					"number_count": numberCounts[carrier.Name],
+					"status":       carrierHealthStatus(healthByName[carrier.Name], loaded),
+					"health":       healthByName[carrier.Name],
+				})
+			}
+			sort.Slice(carrierList, func(i, j int) bool {
+				return carrierList[i]["name"].(string) < carrierList[j]["name"].(string)
+			})
 
 			ctx.JSON(carrierList)
 		})
@@ -895,6 +1014,21 @@ func SetupClientRoutes(app *iris.Application, gateway *Gateway) {
 				ctx.JSON(iris.Map{"error": "Failed to update number"})
 				return
 			}
+
+			// gateway.Numbers holds a separate copy, read by STOP handling and
+			// the /numbers endpoints; keep it in step with the client's copy.
+			gateway.mu.Lock()
+			if idx, ok := gateway.Numbers[targetNumber.Number]; ok && idx != nil {
+				idx.Carrier = targetNumber.Carrier
+				idx.Tag = targetNumber.Tag
+				idx.Group = targetNumber.Group
+				idx.WebHook = targetNumber.WebHook
+				idx.IgnoreStopCmdSending = targetNumber.IgnoreStopCmdSending
+				if targetNumber.Settings != nil {
+					idx.Settings = targetNumber.Settings
+				}
+			}
+			gateway.mu.Unlock()
 
 			ctx.JSON(iris.Map{
 				"message": "Number updated",
@@ -1768,6 +1902,7 @@ func (gateway *Gateway) webInboundCarrier(ctx iris.Context) {
 	if exists {
 		inboundRoute, exists := gateway.Carriers[carrierObj.Name]
 		if exists {
+			gateway.Ops.CarrierInbound(carrierObj.Name)
 
 			// Call the Inbound method of the carrier handler
 			err := inboundRoute.Inbound(ctx)
@@ -2674,108 +2809,7 @@ func SetupMessageRoutes(app *iris.Application, gateway *Gateway) {
 				}
 			}
 
-			// Helper to build period usage
-			buildPeriodUsage := func(msgType string, period string) iris.Map {
-				periodStart := GetPeriodStart(client, period)
-				used, _ := gateway.GetUsageCountByType(client.ID, "", msgType, periodStart)
-
-				var limit int64
-				if client.Settings != nil {
-					limit, _, _ = getEffectiveLimit(client.Settings, nil, msgType, period)
-				}
-
-				var remaining interface{} = nil
-				if limit > 0 {
-					rem := limit - used
-					if rem < 0 {
-						rem = 0
-					}
-					remaining = rem
-				}
-
-				return iris.Map{
-					"current_usage": used,
-					"limit":         limit,
-					"remaining":     remaining,
-				}
-			}
-
-			// Build comprehensive client usage
-			clientUsage := iris.Map{
-				"username": client.Username,
-				"type":     client.Type,
-				"sms": iris.Map{
-					"burst":   buildPeriodUsage("sms", "burst"),
-					"daily":   buildPeriodUsage("sms", "daily"),
-					"monthly": buildPeriodUsage("sms", "monthly"),
-				},
-				"mms": iris.Map{
-					"burst":   buildPeriodUsage("mms", "burst"),
-					"daily":   buildPeriodUsage("mms", "daily"),
-					"monthly": buildPeriodUsage("mms", "monthly"),
-				},
-			}
-
-			// Build per-number usage (focusing on daily for numbers)
-			numberUsage := make([]iris.Map, 0, len(client.Numbers))
-			dailyStart := GetPeriodStart(client, "daily")
-
-			for _, num := range client.Numbers {
-				// Use direction-aware counting to match limit enforcement behavior (outbound only by default)
-				smsUsedOut, _ := gateway.GetUsageCountWithDirection(client.ID, num.Number, "sms", "outbound", dailyStart)
-				mmsUsedOut, _ := gateway.GetUsageCountWithDirection(client.ID, num.Number, "mms", "outbound", dailyStart)
-
-				// Get number limits and limit_both setting
-				var smsDailyLimit, mmsDailyLimit int64
-				limitBoth := false
-				if num.Settings != nil {
-					if num.Settings.SMSDailyLimit > 0 {
-						smsDailyLimit = num.Settings.SMSDailyLimit
-					}
-					if num.Settings.MMSDailyLimit > 0 {
-						mmsDailyLimit = num.Settings.MMSDailyLimit
-					}
-					limitBoth = num.Settings.LimitBoth
-				}
-
-				entry := iris.Map{
-					"number":    num.Number,
-					"direction": "outbound",
-					"sms": iris.Map{
-						"current_usage": smsUsedOut,
-						"limit":         smsDailyLimit,
-					},
-					"mms": iris.Map{
-						"current_usage": mmsUsedOut,
-						"limit":         mmsDailyLimit,
-					},
-					"limit_both": limitBoth,
-				}
-				if num.Tag != "" {
-					entry["tag"] = num.Tag
-				}
-				if num.Group != "" {
-					entry["group"] = num.Group
-				}
-				numberUsage = append(numberUsage, entry)
-			}
-
-			// Calculate reset times using client's timezone
-			burstReset := time.Now().Add(time.Minute)
-			dailyReset := GetPeriodStart(client, "daily").Add(24 * time.Hour)
-			monthlyReset := GetPeriodStart(client, "monthly").AddDate(0, 1, 0)
-
-			ctx.JSON(iris.Map{
-				"client":   clientUsage,
-				"numbers":  numberUsage,
-				"timezone": client.Timezone,
-				"reset_times": iris.Map{
-					"burst":   burstReset.Format(time.RFC3339),
-					"daily":   dailyReset.Format(time.RFC3339),
-					"monthly": monthlyReset.Format(time.RFC3339),
-				},
-				"timestamp": time.Now().Format(time.RFC3339),
-			})
+			ctx.JSON(gateway.buildClientUsage(client))
 		})
 
 		// GET /messages/history - Retrieve message history for the authenticated client
@@ -2812,19 +2846,22 @@ func SetupMessageRoutes(app *iris.Application, gateway *Gateway) {
 
 			// Filter: from number
 			if from := ctx.URLParam("from"); from != "" {
-				cleanFrom := strings.TrimPrefix(from, "+")
-				query = query.Where("`from` = ? OR `from` = ?", from, cleanFrom)
+				query = query.Where(`"from" IN ?`, numberVariants(from))
 			}
 
 			// Filter: to number
 			if to := ctx.URLParam("to"); to != "" {
-				cleanTo := strings.TrimPrefix(to, "+")
-				query = query.Where("`to` = ? OR `to` = ?", to, cleanTo)
+				query = query.Where(`"to" IN ?`, numberVariants(to))
 			}
 
 			// Filter: message type (sms/mms)
 			if msgType := ctx.URLParam("type"); msgType != "" {
 				query = query.Where("type = ?", msgType)
+			}
+
+			// Filter: delivery status (sent/delivered/failed/rejected), comma-separated
+			if status := ctx.URLParam("status"); status != "" {
+				query = query.Where("status IN ?", strings.Split(status, ","))
 			}
 
 			// Filter: direction (inbound/outbound)
@@ -2872,5 +2909,113 @@ func SetupMessageRoutes(app *iris.Application, gateway *Gateway) {
 				"per_page":    perPage,
 			})
 		})
+	}
+}
+
+// buildClientUsage reports a client's usage against its limits for each
+// period, plus daily outbound usage per number. Shared by the client-facing
+// /messages/usage and the admin /clients/{id}/usage endpoints.
+func (gateway *Gateway) buildClientUsage(client *Client) iris.Map {
+	// Helper to build period usage
+	buildPeriodUsage := func(msgType string, period string) iris.Map {
+		periodStart := GetPeriodStart(client, period)
+		used, _ := gateway.GetUsageCountByType(client.ID, "", msgType, periodStart)
+
+		var limit int64
+		if client.Settings != nil {
+			limit, _, _ = getEffectiveLimit(client.Settings, nil, msgType, period)
+		}
+
+		var remaining interface{} = nil
+		if limit > 0 {
+			rem := limit - used
+			if rem < 0 {
+				rem = 0
+			}
+			remaining = rem
+		}
+
+		return iris.Map{
+			"current_usage": used,
+			"limit":         limit,
+			"remaining":     remaining,
+		}
+	}
+
+	// Build comprehensive client usage
+	clientUsage := iris.Map{
+		"username": client.Username,
+		"type":     client.Type,
+		"sms": iris.Map{
+			"burst":   buildPeriodUsage("sms", "burst"),
+			"daily":   buildPeriodUsage("sms", "daily"),
+			"monthly": buildPeriodUsage("sms", "monthly"),
+		},
+		"mms": iris.Map{
+			"burst":   buildPeriodUsage("mms", "burst"),
+			"daily":   buildPeriodUsage("mms", "daily"),
+			"monthly": buildPeriodUsage("mms", "monthly"),
+		},
+	}
+
+	// Build per-number usage (focusing on daily for numbers)
+	numberUsage := make([]iris.Map, 0, len(client.Numbers))
+	dailyStart := GetPeriodStart(client, "daily")
+
+	for _, num := range client.Numbers {
+		// Use direction-aware counting to match limit enforcement behavior (outbound only by default)
+		smsUsedOut, _ := gateway.GetUsageCountWithDirection(client.ID, num.Number, "sms", "outbound", dailyStart)
+		mmsUsedOut, _ := gateway.GetUsageCountWithDirection(client.ID, num.Number, "mms", "outbound", dailyStart)
+
+		// Get number limits and limit_both setting
+		var smsDailyLimit, mmsDailyLimit int64
+		limitBoth := false
+		if num.Settings != nil {
+			if num.Settings.SMSDailyLimit > 0 {
+				smsDailyLimit = num.Settings.SMSDailyLimit
+			}
+			if num.Settings.MMSDailyLimit > 0 {
+				mmsDailyLimit = num.Settings.MMSDailyLimit
+			}
+			limitBoth = num.Settings.LimitBoth
+		}
+
+		entry := iris.Map{
+			"number":    num.Number,
+			"direction": "outbound",
+			"sms": iris.Map{
+				"current_usage": smsUsedOut,
+				"limit":         smsDailyLimit,
+			},
+			"mms": iris.Map{
+				"current_usage": mmsUsedOut,
+				"limit":         mmsDailyLimit,
+			},
+			"limit_both": limitBoth,
+		}
+		if num.Tag != "" {
+			entry["tag"] = num.Tag
+		}
+		if num.Group != "" {
+			entry["group"] = num.Group
+		}
+		numberUsage = append(numberUsage, entry)
+	}
+
+	// Calculate reset times using client's timezone
+	burstReset := time.Now().Add(time.Minute)
+	dailyReset := GetPeriodStart(client, "daily").Add(24 * time.Hour)
+	monthlyReset := GetPeriodStart(client, "monthly").AddDate(0, 1, 0)
+
+	return iris.Map{
+		"client":   clientUsage,
+		"numbers":  numberUsage,
+		"timezone": client.Timezone,
+		"reset_times": iris.Map{
+			"burst":   burstReset.Format(time.RFC3339),
+			"daily":   dailyReset.Format(time.RFC3339),
+			"monthly": monthlyReset.Format(time.RFC3339),
+		},
+		"timestamp": time.Now().Format(time.RFC3339),
 	}
 }

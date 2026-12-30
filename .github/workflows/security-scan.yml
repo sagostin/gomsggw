@@ -1,0 +1,111 @@
+# Scans what gomsggw ships for known vulnerabilities.
+#
+#   go      govulncheck: Go code, modules and standard library (reachable only)
+#   npm     npm audit: admin-ui dependencies
+#   images  Trivy: OS packages and Go binary inside both Docker images
+#
+# Runs daily because new CVEs are published against code that has not changed.
+# Actions are pinned by commit; Dependabot (.github/dependabot.yml) bumps them.
+name: Security scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go (govulncheck)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # govulncheck itself needs a current Go, usually newer than ours.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Install govulncheck
+        run: GOBIN="$RUNNER_TEMP/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+      # Standard library findings depend on the Go version, so scan with the one
+      # the Dockerfile builds with. The golang image ignores go.mod's toolchain.
+      - name: Read Go version from Dockerfile
+        id: go
+        run: |
+          version=$(sed -nE 's/^FROM golang:([0-9]+(\.[0-9]+)+).*/\1/p' Dockerfile | head -n1)
+          if [ -z "$version" ]; then
+            echo "::error file=Dockerfile::No 'FROM golang:<version>' line found"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          check-latest: true
+
+      # Root package only: that is what ships, and migration/ does not compile
+      # as a package (see Makefile).
+      - name: Run govulncheck
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          go version
+          "$RUNNER_TEMP/bin/govulncheck" .
+
+  npm:
+    name: npm (admin-ui)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Run npm audit
+        working-directory: admin-ui
+        run: npm audit --package-lock-only --audit-level=high
+
+  images:
+    name: Image (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gateway
+            context: .
+          - name: admin-ui
+            context: admin-ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build image
+        run: docker build --pull -t "scan/${{ matrix.name }}:ci" "${{ matrix.context }}"
+      # Only fails on HIGH/CRITICAL issues that already have a fix.
+      # To accept one, add its CVE ID to a .trivyignore file with a reason.
+      - name: Run Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: scan/${{ matrix.name }}:ci
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"

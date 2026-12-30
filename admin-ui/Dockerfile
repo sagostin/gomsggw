@@ -10,7 +10,10 @@ COPY . .
 RUN npm run build
 
 # Serve stage: static SPA + reverse proxy for the gateway admin API
-FROM nginx:1.27-alpine
+FROM nginx:1.30-alpine
+
+# Apply Alpine security updates published since the base image was built
+RUN apk --no-cache upgrade
 
 # The official nginx entrypoint runs envsubst on /etc/nginx/templates/*.template
 # using only the container's environment variables (GATEWAY_URL).

@@ -1,5 +1,5 @@
 # Start from a Golang base image
-FROM golang:1.22-alpine AS builder
+FROM golang:1.27-alpine AS builder
 
 # Configure Go proxy
 ENV GOPROXY=https://proxy.golang.org,direct
@@ -22,8 +22,9 @@ RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo -o main .
 # Start a new stage from scratch
 FROM alpine:latest
 
-# Add CA certificates and ffmpeg, then create a non-root user
-RUN apk --no-cache add ca-certificates ffmpeg curl && \
+# Apply Alpine security updates, add CA certificates and ffmpeg, then create a non-root user
+RUN apk --no-cache upgrade && \
+    apk --no-cache add ca-certificates ffmpeg curl && \
     adduser -D appuser
 
 # Set the working directory

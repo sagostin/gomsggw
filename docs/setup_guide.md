@@ -11,7 +11,7 @@ For current end-to-end workflows, use:
 
 ## Prerequisites
 
-- **Go 1.22+** compiled gateway binary (or Docker image)
+- **Go 1.27+** compiled gateway binary (or Docker image)
 - **PostgreSQL** database
 - **Python 3.9+** for the CLI management tool
 - Required environment variables (see [Configuration](configuration.md))

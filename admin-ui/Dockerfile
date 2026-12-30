@@ -10,7 +10,7 @@ COPY . .
 RUN npm run build
 
 # Serve stage: static SPA + reverse proxy for the gateway admin API
-FROM nginx:1.30-alpine
+FROM nginx:1.31-alpine
 
 # Apply Alpine security updates published since the base image was built
 RUN apk --no-cache upgrade

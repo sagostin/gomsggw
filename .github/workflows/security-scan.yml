@@ -23,6 +23,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Checkout must not set persist-credentials: false here. go-smpp is recorded as a
+# submodule without a .gitmodules entry, and that option makes checkout fail on it.
 jobs:
   go:
     name: Go (govulncheck)
@@ -30,8 +32,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
 
       # govulncheck itself needs a current Go, usually newer than ours.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -72,8 +72,6 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -95,8 +93,6 @@ jobs:
             context: admin-ui
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: Build image
         run: docker build --pull -t "scan/${{ matrix.name }}:ci" "${{ matrix.context }}"
       # Only fails on HIGH/CRITICAL issues that already have a fix.
